@@ -15,3 +15,13 @@ class OrchConfig(BaseModel):
     timeouts: dict[str, int | None] = Field(
         default_factory=lambda: {"implement": 1200, "review": 600, "validate": 300, "brainstorm": None})
     merge_poll_s: int = 30
+
+
+def load_config(target: Path) -> OrchConfig:
+    path = Path(target) / "orch.toml"
+    if not path.exists():
+        return OrchConfig()
+    data = tomllib.loads(path.read_text())
+    if "timeouts" in data:
+        data["timeouts"] = {**OrchConfig().timeouts, **data["timeouts"]}
+    return OrchConfig(**data)

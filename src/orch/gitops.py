@@ -32,7 +32,7 @@ class Git:
         return self.cmd(["git", *args], self.repo)
 
     def is_clean(self) -> bool:
-        return self._git("status", "--porcelain").strip() == ""
+        return self._git("status", "--porcelain", "--untracked-files=no").strip() == ""
 
     def current_branch(self) -> str:
         return self._git("rev-parse", "--abbrev-ref", "HEAD").strip()

@@ -93,5 +93,7 @@ def test_commit_count_and_changed_paths_real_repo(tmp_path):
     assert git.commit_count("main") == 2
     assert sorted(git.changed_paths(base)) == ["b.txt", "tests/t.py"]
     assert git.branch_exists("feat/x") and not git.branch_exists("nope")
-    (tmp_path / "dirty").write_text("x")
+    (tmp_path / "untracked").write_text("x")
+    assert git.is_clean()
+    (tmp_path / "b.txt").write_text("changed")
     assert not git.is_clean()
