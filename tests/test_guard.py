@@ -44,7 +44,7 @@ def repo(tmp_path):
     ("reviewer", "echo $(gh pr merge 3)", False),
     ("reviewer", "ls | gh pr ready 3", False),
     ("brainstorm", "git commit -m x", False),
-    ("reviewer", "gh pr review 3 --comment --body x", True),
+    ("reviewer", "gh pr review 3 --comment --body x", False),
     ("implementer", "echo 'unterminated", True),
     ("implementer", "echo 'gh pr merge", False),
 ])
@@ -123,3 +123,49 @@ def test_main_exits_0_when_allowed(repo):
     r = subprocess.run([sys.executable, "-m", "orch.guard", "implementer"],
                        input=json.dumps(bash("ls", cwd)), capture_output=True, text=True, env=env)
     assert r.returncode == 0
+
+
+HEREDOC_COMMIT = """git commit -m "$(cat <<'EOF'
+feat: add X (closes #3)
+
+Body line; with | pipes & stuff
+EOF
+)\""""
+
+
+@pytest.mark.parametrize("role,cmd,allowed", [
+    # Final review, Critical 1: ordinary commit messages must not be blocked
+    ("implementer", HEREDOC_COMMIT, True),
+    ("implementer", 'git commit -m "feat: add X (closes #3)"', True),
+    ("implementer", 'git commit -m "a; b"', True),
+    ("implementer", 'git commit -m "a|b"', True),
+    ("implementer", 'git commit -m "line one\nline two"', True),
+    ("implementer", 'git add -A && git commit -m "fix: thing (x)"', True),
+    ("implementer", 'echo "$(gh pr merge 3)"', False),
+    ("implementer", "echo `gh pr merge 3`", False),
+    ("implementer", "ls\ngh pr merge 1", False),
+    # Final review, minors: realistic wrappers
+    ("implementer", "timeout 60 git push", False),
+    ("implementer", "nice -n 5 git push", False),
+    ("implementer", "env -u X gh pr merge 1", False),
+    ("reviewer", "bash -lc 'gh pr ready 3'", False),
+    ("implementer", "eval 'git push origin HEAD'", False),
+    ("implementer", "gh pr -R o/r merge 1", False),
+    ("implementer", "git commit --amend --no-edit", False),
+    ("reviewer", "gh pr comment 3 --body hi", False),
+    ("reviewer", "gh pr edit 3 --title x", False),
+    ("reviewer", "gh pr checkout 3", False),
+    ("reviewer", "gh api repos/o/r/issues/3/comments -f body=x", False),
+    ("reviewer", "gh api repos/o/r/pulls/3/files", True),
+    ("implementer", "gh pr view 3 --json state", True),
+])
+def test_bash_rules_after_review(repo, role, cmd, allowed):
+    cwd, hd = repo
+    d = decide(role, bash(cmd, cwd), hd, PROTECTED)
+    assert d.allow is allowed, d.reason
+
+
+def test_protected_entry_without_slash_covers_children(repo):
+    cwd, hd = repo
+    assert not decide("implementer", write(cwd / "testdata" / "e.json", cwd), hd, ["testdata"]).allow
+    assert decide("implementer", write(cwd / "testdatax.py", cwd), hd, ["testdata"]).allow
