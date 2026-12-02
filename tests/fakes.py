@@ -23,3 +23,27 @@ class FakeRunner:
             raise AssertionError(f"unexpected {role} call #{n}")
         result = fn(Path(cwd))
         return result if result is not None else AgentResult(0, False, Path(log_path))
+
+
+class FakeCmd:
+    """Records argv lists; returns canned stdout for the longest matching argv prefix."""
+
+    def __init__(self, responses: dict[tuple[str, ...], object] | None = None):
+        self.responses = dict(responses or {})
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv: list[str], cwd) -> str:
+        self.calls.append(list(argv))
+        best = None
+        for prefix, out in self.responses.items():
+            if tuple(argv[: len(prefix)]) == prefix and (best is None or len(prefix) > len(best[0])):
+                best = (prefix, out)
+        if best is None:
+            return ""
+        out = best[1]
+        if isinstance(out, Exception):
+            raise out
+        return out(argv) if callable(out) else out
+
+    def called(self, *prefix: str) -> list[list[str]]:
+        return [c for c in self.calls if tuple(c[: len(prefix)]) == prefix]
