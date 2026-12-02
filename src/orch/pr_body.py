@@ -51,12 +51,42 @@ def _activity_line(rec: EventRecord, reviews: dict[int, ReviewHandoff]) -> str |
     return f"- **{what}** · {rec.actor.capitalize()} · Revision {rec.revision}"
 
 
+def render_reviewer_guide(order: list[tuple[str, str]], numstat: dict[str, tuple[int, int]],
+                          since_review: tuple[int, list[str]] | None) -> str:
+    """Which files to read, in what order, and why — so a human can review the PR in one pass."""
+    ordered, described = [], set()
+    for path, why in order:
+        if path in numstat and path not in described:
+            ordered.append((path, why))
+            described.add(path)
+    rest = sorted((p for p in numstat if p not in described), key=lambda p: -sum(numstat[p]))
+    lines = ["## Reviewer guide", ""]
+    if not ordered:
+        lines += ["_The implementer gave no reading order; files are listed largest change first._", ""]
+        ordered, rest = [(p, "") for p in rest], []
+    total = sum(a + d for a, d in numstat.values())
+    lines += [f"{len(numstat)} files, {total} lines changed. Read top to bottom.", "",
+              "| # | File | +/− | Why read it |", "|---|---|---|---|"]
+    for i, (path, why) in enumerate(ordered, 1):
+        add, dele = numstat[path]
+        lines.append(f"| {i} | `{path}` | +{add} −{dele} | {why.replace('|', '/')} |")
+    if rest:
+        lines += ["", "Also changed, not described: " + ", ".join(
+            f"`{p}` (+{numstat[p][0]} −{numstat[p][1]})" for p in rest)]
+    if since_review:
+        rev, files = since_review
+        lines += ["", f"### Changed since review {rev} (the repair for its findings)", "",
+                  *([f"- `{f}`" for f in files] or ["_Nothing._"])]
+    return "\n".join(lines)
+
+
 def render_pr_body(title: str, implementation_md: str, acceptance: list[str],
-                   events: list[EventRecord], reviews: dict[int, ReviewHandoff]) -> str:
+                   events: list[EventRecord], reviews: dict[int, ReviewHandoff], guide: str = "") -> str:
     summary = section(implementation_md, "## Summary") or "_No summary yet._"
     criteria = "\n".join(f"- [ ] {a}" for a in acceptance) or "_None listed in the PRD._"
     activity = [line for rec in events if (line := _activity_line(rec, reviews))]
     return "\n\n".join([
+        *([guide] if guide else []),
         f"_Task: {title}_",
         "## Implementation summary", summary,
         "## Acceptance criteria", criteria,

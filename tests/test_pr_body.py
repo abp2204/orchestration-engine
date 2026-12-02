@@ -60,3 +60,43 @@ def test_summary_section_extracted():
 
 def test_section_missing_returns_empty():
     assert section("# x\n", "## Nope") == ""
+
+
+def test_reviewer_guide_orders_files_and_flags_undescribed():
+    from orch.pr_body import render_reviewer_guide
+    guide = render_reviewer_guide(
+        [("src/states.py", "the table"), ("src/engine.py", "handlers"), ("gone.py", "deleted from plan")],
+        {"src/engine.py": (120, 4), "src/states.py": (40, 0), "uv.lock": (300, 0), "src/util.py": (12, 1)},
+        since_review=None)
+    lines = guide.splitlines()
+    assert lines[0] == "## Reviewer guide"
+    rows = [l for l in lines if l.startswith("| ") and l[2].isdigit()]
+    assert rows[0].startswith("| 1 | `src/states.py` | +40 −0 | the table")
+    assert rows[1].startswith("| 2 | `src/engine.py` | +120 −4 | handlers")
+    assert "gone.py" not in guide
+    assert "Also changed, not described: `uv.lock` (+300 −0), `src/util.py` (+12 −1)" in guide
+
+
+def test_reviewer_guide_since_last_review():
+    from orch.pr_body import render_reviewer_guide
+    guide = render_reviewer_guide([("a.py", "x")], {"a.py": (1, 0)}, since_review=(0, ["a.py", "b.py"]))
+    assert "### Changed since review 0" in guide
+    assert "- `a.py`\n- `b.py`" in guide
+
+
+def test_reviewer_guide_without_order_lists_by_size():
+    from orch.pr_body import render_reviewer_guide
+    guide = render_reviewer_guide([], {"small.py": (1, 0), "big.py": (50, 5)}, since_review=None)
+    rows = [l for l in guide.splitlines() if l.startswith("| ") and l[2].isdigit()]
+    assert rows[0].startswith("| 1 | `big.py`") and "no reading order" in guide.lower()
+
+
+def test_guide_goes_first_in_body():
+    body = render_pr_body("T", IMPL, ["a"], [], {}, guide="## Reviewer guide\n\nX")
+    assert body.index("## Reviewer guide") < body.index("## Implementation summary")
+
+
+def test_reviewer_guide_dedupes_paths():
+    from orch.pr_body import render_reviewer_guide
+    guide = render_reviewer_guide([("a.py", "first"), ("a.py", "again")], {"a.py": (1, 0)}, since_review=None)
+    assert guide.count("`a.py`") == 1 and "first" in guide

@@ -13,7 +13,7 @@ from orch.states import Event as E, State as S
 from orch.store import RunState, RunStore, run_dir_for
 
 PRD = "# Row validation\n\n## Acceptance criteria\n- Reject ambiguous plants\n"
-IMPL = "## Summary\nDid it.\n\n## Files changed\n- app.py\n\n## How to verify\npytest\n"
+IMPL = "## Summary\nDid it.\n\n## Files changed\n- app.py\n\n## Reading order\n- `app.py` — start here\n\n## How to verify\npytest\n"
 BLOCK = {"severity": "blocking", "file": "app.py", "line": 1, "summary": "ambiguous plant resolution"}
 
 
@@ -390,3 +390,20 @@ def test_draft_unsupported_falls_back(env):
     cmd.responses[("gh", "pr", "create")] = create
     assert eng.run().state == S.COMPLETE
     assert [c for c in cmd.called("gh", "pr", "create") if "--draft" not in c]
+
+
+def test_pr_body_has_reviewer_guide_and_since_review(env):
+    repo, store = env
+    impl_with_order = IMPL.replace("## How to verify", "## Reading order\n- `app.py` — the only change\n\n## How to verify")
+    eng, _, cmd = make_engine(repo, store, {
+        ("implementer", 0): implement("x = 1\n", handoff=impl_with_order),
+        ("reviewer", 0): review("fail", [BLOCK]),
+        ("implementer", 1): implement("y = 2\n", path="other.py", handoff=impl_with_order),
+        ("reviewer", 1): review("pass"),
+    })
+    eng.run()
+    body = (store.handoff_dir / "pr_body.md").read_text()
+    assert body.index("## Reviewer guide") < body.index("## Implementation summary")
+    assert "| 2 | `app.py` |" in body
+    assert "### Changed since review 0" in body and "- `other.py`" in body
+    assert "| 1 | `docs/tasks/t.md` |" in body and "approved task" in body

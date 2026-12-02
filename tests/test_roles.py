@@ -36,3 +36,8 @@ def test_reviewer_prompt_names_review_json_and_pr():
 
 def test_brainstorm_prompt_names_task():
     assert "tasks/t.md" in brainstorm_prompt(Path("tasks/t.md"))
+
+
+def test_implementer_prompt_asks_for_reading_order():
+    p = implementer_prompt("# PRD", Path("/h"), None)
+    assert "## Reading order" in p

@@ -25,6 +25,7 @@ class RunState(BaseModel):
     failed_from: State | None = None
     budget_override: int | None = None
     last_test_failure: str | None = None
+    last_reviewed: tuple[int, str] | None = None  # (revision, head) of the last failed review
 
 
 class EventRecord(BaseModel):

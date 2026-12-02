@@ -1,5 +1,6 @@
 """Handoff files are the only channel from agents back to the orchestrator."""
 
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -46,7 +47,7 @@ def load_review(path: Path) -> ReviewHandoff:
         raise HandoffError(f"{path.name} is invalid: {e}") from e
 
 
-REQUIRED_IMPL_HEADINGS = ("## Summary", "## Files changed", "## How to verify")
+REQUIRED_IMPL_HEADINGS = ("## Summary", "## Files changed", "## Reading order", "## How to verify")
 
 
 def load_implementation(path: Path) -> str:
@@ -58,3 +59,18 @@ def load_implementation(path: Path) -> str:
     if missing:
         raise HandoffError(f"{path.name} is missing headings: {', '.join(missing)}")
     return text
+
+
+_ORDER_LINE = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+`([^`]+)`\s*(?:—|–|-|:)?\s*(.*)$")
+
+
+def parse_reading_order(implementation_md: str) -> list[tuple[str, str]]:
+    """(path, why) pairs from the `## Reading order` section, in the order the implementer gave."""
+    out, inside = [], False
+    for line in implementation_md.splitlines():
+        if line.strip().startswith("## "):
+            inside = line.strip() == "## Reading order"
+            continue
+        if inside and (m := _ORDER_LINE.match(line)):
+            out.append((m.group(1).strip(), m.group(2).strip()))
+    return out
