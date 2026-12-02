@@ -11,6 +11,7 @@ from typing import Callable
 from orch.attention import render_attention
 from orch.config import OrchConfig
 from orch.gitops import CmdError, Git, GitHub
+from orch.guard import is_protected
 from orch.handoffs import HandoffError, ReviewHandoff, load_implementation, load_review
 from orch.pr_body import acceptance_from_prd, render_pr_body
 from orch.roles import brainstorm_prompt, implementer_prompt, reviewer_prompt
@@ -42,6 +43,7 @@ class Engine:
         self.store, self.cfg, self.runner, self.git, self.gh = store, cfg, runner, git, gh
         self.run_tests, self.sleep, self.on_change = run_tests, sleep, on_change
         self.st = store.load()
+        self._accept_manual = False
         self._handlers: dict[State, Callable[[], Outcome]] = {
             State.BRAINSTORMING: self._brainstorm,
             State.AWAITING_PLAN_APPROVAL: self._await_plan,
@@ -67,6 +69,8 @@ class Engine:
             outcome = self._handlers[self.st.state]()
         except CmdError as e:
             outcome = self._failing(f"command failed: {e}")
+        except Exception as e:  # anything unexpected stops the run visibly, never silently
+            outcome = self._failing(f"unexpected error: {type(e).__name__}: {e}")
         if outcome is not None:
             self._apply(*outcome)
         return self.st
@@ -81,7 +85,9 @@ class Engine:
         self._apply(*self._failing(reason))
         return self.st
 
-    def reopen(self, budget: int | None = None) -> RunState:
+    def reopen(self, budget: int | None = None, accept: bool = False) -> RunState:
+        """Return a stopped run to work. accept=True means the human fixed the step by hand and
+        committed: the next implement/repair step is accepted without running the agent."""
         if self.st.state != State.NEEDS_HUMAN_ATTENTION or self.st.failed_from is None:
             raise ValueError("only a run in NEEDS_HUMAN_ATTENTION can be reopened")
         back_to = State.REPAIRING if (self.st.reason or "").endswith("budget spent") else self.st.failed_from
@@ -89,6 +95,7 @@ class Engine:
                           to_state=back_to, revision=self.st.revision, actor="human",
                           note=f"budget {budget}" if budget is not None else "")
         self.st.state, self.st.reason = back_to, None
+        self._accept_manual = accept and back_to in (State.IMPLEMENTING, State.REPAIRING)
         if budget is not None:
             self.st.budget_override = budget
         self.store.append(rec)
@@ -167,17 +174,30 @@ class Engine:
         except CmdError:
             pass  # a stale PR body is not worth stopping the run for
 
+    def _dirty(self, role: str) -> str | None:
+        dirty = self.git.dirty_paths()
+        if dirty:
+            more = f" (+{len(dirty) - 5} more)" if len(dirty) > 5 else ""
+            return f"uncommitted changes left by {role}: {', '.join(dirty[:5])}{more}"
+        return None
+
+    def _protected_change(self) -> str | None:
+        for path in self.git.changed_paths(self.cfg.base_branch):
+            if is_protected(path, self.cfg.protected_paths):
+                return f"protected path changed: {path}"
+        return None
+
     def _check_agent(self, res: AgentResult, head_before: str, label: str) -> str | None:
         if res.timed_out:
             return f"{label} timed out"
         if res.exit_code != 0:
             return f"agent exited {res.exit_code}"
+        if err := self._dirty("implementer"):
+            return err
         if self.git.commit_count(head_before) == 0:
             return "no commits"
-        for path in self.git.changed_paths(head_before):
-            for p in self.cfg.protected_paths:
-                if (p.endswith("/") and path.startswith(p)) or path == p:
-                    return f"protected path changed: {path}"
+        if err := self._protected_change():
+            return err
         try:
             load_implementation(self.hd / "implementation.md")
         except HandoffError as e:
@@ -210,7 +230,17 @@ class Engine:
             self.git.add_commit([rel], f"docs: task {self.st.slug}")
         return Event.BRANCH_READY, "orchestrator", ""
 
+    def _accept(self) -> None:
+        self._accept_manual = False
+        impl = self.hd / "implementation.md"
+        if not impl.exists():
+            impl.write_text("## Summary\nFixed by hand by the human after the run stopped.\n\n"
+                            "## Files changed\nSee the commits on this branch.\n\n## How to verify\nRun the tests.\n")
+
     def _implement(self) -> Outcome:
+        if self._accept_manual:
+            self._accept()
+            return Event.IMPLEMENTED, "human", "accepted manual fix"
         head = self.git.head()
         (self.hd / "implementation.md").unlink(missing_ok=True)
         res = self._agent("implementer", implementer_prompt(self._prd(), self.hd, None,
@@ -251,7 +281,12 @@ class Engine:
         review = None
         for attempt in range(2):
             path.unlink(missing_ok=True)
+            head = self.git.head()
             res = self._agent("reviewer", prompt, "review")
+            if err := self._dirty("reviewer"):
+                return self._failing(err)
+            if self.git.head() != head:
+                return self._failing("reviewer made commits")
             if res.timed_out:
                 return self._failing("review timed out")
             if res.exit_code != 0:
@@ -272,11 +307,16 @@ class Engine:
         return self._failing("revision budget spent")
 
     def _repair(self) -> Outcome:
+        if self._accept_manual:
+            self._accept()
+            self.st.revision += 1
+            self.git.push(self.st.branch)
+            return Event.REPAIRED, "human", "accepted manual fix"
         findings = None
         if not self.st.last_test_failure:
-            last = self._reviews().get(self.st.revision)
-            findings = last.blocking if last else None
-        self.st.revision += 1
+            reviews = self._reviews()
+            past = [r for r in reviews if r <= self.st.revision]
+            findings = reviews[max(past)].blocking if past else None
         head = self.git.head()
         (self.hd / "implementation.md").unlink(missing_ok=True)
         res = self._agent("implementer", implementer_prompt(
@@ -285,6 +325,7 @@ class Engine:
         if err := self._check_agent(res, head, "implement"):
             return self._failing(err)
         self.git.push(self.st.branch)
+        self.st.revision += 1  # only a completed repair spends a round
         return Event.REPAIRED, "implementer", ""
 
     def _validate(self) -> Outcome:

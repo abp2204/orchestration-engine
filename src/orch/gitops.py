@@ -57,7 +57,17 @@ class Git:
         return int(self._git("rev-list", "--count", f"{base}..HEAD").strip() or 0)
 
     def changed_paths(self, since: str) -> list[str]:
-        return [p for p in self._git("diff", "--name-only", f"{since}..HEAD").splitlines() if p]
+        """Files changed on this branch since `since` (a commit or the base branch). Renames count as
+        both the old and the new path."""
+        return [p for p in self._git("diff", "--name-only", "--no-renames", f"{since}...HEAD").splitlines() if p]
+
+    def dirty_paths(self) -> list[str]:
+        """Uncommitted changes, untracked files included (git's exclude rules still apply)."""
+        out = []
+        for line in self._git("status", "--porcelain", "--untracked-files=all").splitlines():
+            if len(line) > 3:
+                out.append(line[3:].split(" -> ")[-1].strip('"'))
+        return out
 
     def add_commit(self, paths: list[str], message: str) -> None:
         self._git("add", "--", *paths)
@@ -91,8 +101,13 @@ class GitHub:
         existing = self.find_pr(branch)
         if existing is not None:
             return existing
-        out = self._gh("pr", "create", "--draft", "--head", branch, "--base", base,
-                       "--title", title, "--body-file", str(body_file))
+        args = ["--head", branch, "--base", base, "--title", title, "--body-file", str(body_file)]
+        try:
+            out = self._gh("pr", "create", "--draft", *args)
+        except CmdError as e:
+            if "draft" not in e.stderr.lower():
+                raise
+            out = self._gh("pr", "create", *args)  # draft PRs unavailable (e.g. private repo on GitHub Free)
         m = re.search(r"/pull/(\d+)", out)
         if not m:
             raise CmdError(["gh", "pr", "create"], 0, f"could not parse PR number from {out!r}")

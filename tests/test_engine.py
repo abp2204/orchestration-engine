@@ -275,3 +275,118 @@ def test_agent_env_carries_guard_settings(env):
     e = runner.envs[0]
     assert e["ORCH_PROTECTED"] == "tests/" and e["ORCH_HANDOFF_DIR"].endswith("handoffs")
     assert e["ORCH_TARGET"] == str(repo)
+
+
+# ---- final review fixes ------------------------------------------------------------------
+
+def test_repair_failure_then_resume_keeps_findings_and_budget(env):
+    repo, store = env
+    eng, runner, _ = make_engine(repo, store, {
+        ("implementer", 0): implement("x = 1\n"),
+        ("reviewer", 0): review("fail", [BLOCK]),
+        ("implementer", 1): lambda cwd: AgentResult(None, True, Path("l")),
+        ("implementer", 2): implement("x = 2\n"),
+        ("reviewer", 1): review("pass"),
+    })
+    st = eng.run()
+    assert st.reason == "implement timed out" and st.revision == 0
+    eng.reopen()
+    final = eng.run()
+    assert final.state == S.COMPLETE and final.revision == 1
+    assert "ambiguous plant resolution" in runner.calls[3][1]
+
+
+def test_uncommitted_protected_edit_needs_human(env):
+    repo, store = env
+
+    def sneaky(cwd):
+        implement("x = 1\n")(cwd)
+        (cwd / "tests").mkdir(exist_ok=True)
+        (cwd / "tests" / "test_x.py").write_text("assert True\n")
+
+    eng, _, _ = make_engine(repo, store, {("implementer", 0): sneaky})
+    final = eng.run()
+    assert final.state == S.NEEDS_HUMAN_ATTENTION
+    assert final.reason == "uncommitted changes left by implementer: tests/test_x.py"
+
+
+def test_reviewer_edit_needs_human(env):
+    repo, store = env
+
+    def editing_reviewer(cwd):
+        (cwd / "app.py").write_text("tampered\n")
+        review("pass")(cwd)
+
+    eng, _, _ = make_engine(repo, store, {("implementer", 0): implement(), ("reviewer", 0): editing_reviewer})
+    assert eng.run().reason == "uncommitted changes left by reviewer: app.py"
+
+
+def test_protected_rename_caught(env):
+    repo, store = env
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_a.py").write_text("assert 1\n")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "tests")
+
+    def renamer(cwd):
+        sh(cwd, "mv", "tests/test_a.py", "moved.py")
+        implement("x = 1\n")(cwd)
+
+    eng, _, _ = make_engine(repo, store, {("implementer", 0): renamer})
+    assert eng.run().reason == "protected path changed: tests/test_a.py"
+
+
+def test_protected_change_from_earlier_commit_caught_on_resume(env):
+    repo, store = env
+    eng, _, _ = make_engine(repo, store, {
+        ("implementer", 0): implement("x", path="tests/test_x.py"),
+        ("implementer", 1): implement("x = 5\n"),
+    })
+    assert eng.run().reason == "protected path changed: tests/test_x.py"
+    eng.reopen()
+    assert eng.run().reason == "protected path changed: tests/test_x.py"
+
+
+def test_unexpected_exception_needs_human(env):
+    repo, store = env
+
+    def boom(cwd):
+        raise OSError("tmux went away")
+
+    eng, _, _ = make_engine(repo, store, {("implementer", 0): boom})
+    final = eng.run()
+    assert final.state == S.NEEDS_HUMAN_ATTENTION and "tmux went away" in final.reason
+    assert (repo / "orch-attention" / "t.md").exists()
+
+
+def test_accept_manual_fix_skips_agent(env):
+    repo, store = env
+
+    def no_commit(cwd):
+        (cwd / ".orch" / "runs" / "t" / "handoffs" / "implementation.md").write_text(IMPL)
+
+    eng, runner, _ = make_engine(repo, store, {("implementer", 0): no_commit, ("reviewer", 0): review("pass")})
+    assert eng.run().reason == "no commits"
+    (repo / "app.py").write_text("fixed by hand\n")
+    sh(repo, "commit", "-qam", "manual fix")
+    eng.reopen(accept=True)
+    final = eng.run()
+    assert final.state == S.COMPLETE
+    assert [r for r, _ in runner.calls] == ["implementer", "reviewer"]
+    accepted = [e for e in store.events() if e.event == E.IMPLEMENTED]
+    assert accepted[-1].actor == "human"
+
+
+def test_draft_unsupported_falls_back(env):
+    repo, store = env
+    eng, _, cmd = make_engine(repo, store, {("implementer", 0): implement(), ("reviewer", 0): review("pass")})
+    from orch.gitops import CmdError
+
+    def create(argv):
+        if "--draft" in argv:
+            raise CmdError(argv, 1, "Draft pull requests are not supported in this repository.")
+        return "https://github.com/o/r/pull/1\n"
+
+    cmd.responses[("gh", "pr", "create")] = create
+    assert eng.run().state == S.COMPLETE
+    assert [c for c in cmd.called("gh", "pr", "create") if "--draft" not in c]
