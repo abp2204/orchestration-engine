@@ -78,6 +78,10 @@ class SubprocessRunner:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
             return AgentResult(None, True, log_path)
+        except KeyboardInterrupt:  # never leave an agent running behind a stopped orchestrator
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            raise
         return AgentResult(_read_exit(log_path), False, log_path)
 
 
@@ -104,9 +108,22 @@ class TmuxRunner:
         except subprocess.CalledProcessError:
             pass
         deadline = None if timeout_s is None else time.monotonic() + timeout_s
-        while (code := _read_exit(log_path)) is None:
-            if deadline is not None and time.monotonic() > deadline:
-                subprocess.run(["tmux", "kill-pane", "-t", pane], capture_output=True)
-                return AgentResult(None, True, log_path)
-            time.sleep(self.poll_s)
+        try:
+            while (code := _read_exit(log_path)) is None:
+                if deadline is not None and time.monotonic() > deadline:
+                    self._kill(pane)
+                    return AgentResult(None, True, log_path)
+                if not self._alive(pane):
+                    return AgentResult(_read_exit(log_path), False, log_path)
+                time.sleep(self.poll_s)
+        except KeyboardInterrupt:  # never leave an agent running behind a stopped orchestrator
+            self._kill(pane)
+            raise
         return AgentResult(code, False, log_path)
+
+    def _kill(self, pane: str) -> None:
+        subprocess.run(["tmux", "kill-pane", "-t", pane], capture_output=True)
+
+    def _alive(self, pane: str) -> bool:
+        r = subprocess.run(["tmux", "list-panes", "-a", "-F", "#{pane_id}"], capture_output=True, text=True)
+        return r.returncode == 0 and pane in r.stdout.split()

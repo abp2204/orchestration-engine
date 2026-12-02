@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from orch.handoffs import ReviewHandoff
+from orch.states import State
 from orch.store import EventRecord, RunState
 
 RETRYABLE = ("tests failed", "no commits", "protected path changed", "invalid handoff", "agent exited")
@@ -14,8 +15,11 @@ def _decisions(run: RunState, budget: int) -> list[str]:
     out = []
     if reason.startswith("revision budget spent") or "budget spent" in reason:
         out.append(f"Grant one more repair round: `{resume} --budget {budget + 1}`")
-    if reason.startswith(RETRYABLE) or reason.endswith("timed out"):
-        out.append(f"Fix it by hand (commit on `{run.branch}`), then retry this step: `{resume}`")
+    if reason.startswith(RETRYABLE) or reason.endswith("timed out") or reason.startswith("uncommitted"):
+        out.append(f"Let the agent retry this step: `{resume}`")
+        if run.failed_from in (State.IMPLEMENTING, State.REPAIRING):
+            out.append(f"Or fix it yourself, commit on `{run.branch}` (working tree clean), "
+                       f"and accept your fix without rerunning the agent: `{resume} --accept`")
     if not out:
         out.append(f"Investigate, then retry: `{resume}`")
     if run.pr_number:

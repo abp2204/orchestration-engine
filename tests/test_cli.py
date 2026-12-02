@@ -110,3 +110,80 @@ def test_status_lists_runs(repo, capsys):
     assert main(["status", "--target", str(repo)]) == 0
     out = capsys.readouterr().out
     assert "row-validation" in out and "REVIEWING" in out
+
+
+# ---- final review fixes ------------------------------------------------------------------
+
+def _stopped_run(repo, state=State.NEEDS_HUMAN_ATTENTION, failed_from=State.IMPLEMENTING):
+    store = RunStore(run_dir_for(repo, "row-validation"))
+    store.save(RunState(slug="row-validation", task_path="tasks/row-validation.md", title="x", state=state,
+                        branch="feat/row-validation", reason="no commits", failed_from=failed_from))
+    return store
+
+
+def test_resume_refuses_wrong_branch(repo, capsys):
+    _stopped_run(repo)
+    sh(repo, "switch", "-q", "-c", "feat/row-validation")
+    sh(repo, "switch", "-q", "main")
+    assert main(["resume", "row-validation", "--target", str(repo)]) == 1
+    assert "switch to feat/row-validation" in capsys.readouterr().err
+
+
+def test_resume_refuses_dirty_tree(repo, capsys):
+    _stopped_run(repo)
+    sh(repo, "switch", "-q", "-c", "feat/row-validation")
+    (repo / "app.py").write_text("wip\n")
+    assert main(["resume", "row-validation", "--target", str(repo)]) == 1
+    assert "uncommitted changes" in capsys.readouterr().err
+
+
+def test_resume_accept_passes_flag(repo, monkeypatch):
+    store = _stopped_run(repo)
+    sh(repo, "switch", "-q", "-c", "feat/row-validation")
+    seen = {}
+
+    class FakeEngine:
+        def __init__(self):
+            self.st = store.load()
+
+        def reopen(self, budget=None, accept=False):
+            seen.update(budget=budget, accept=accept)
+
+        def run(self):
+            return self.st
+
+    monkeypatch.setattr("orch.cli._build_engine", lambda *a: FakeEngine())
+    main(["resume", "row-validation", "--target", str(repo), "--accept", "--budget", "3"])
+    assert seen == {"budget": 3, "accept": True}
+
+
+def test_run_from_subfolder_uses_repo_root(repo, monkeypatch):
+    (repo / "sub").mkdir()
+    monkeypatch.setattr("orch.cli._build_engine", lambda *a: None)
+    monkeypatch.chdir(repo / "sub")
+    assert main(["run", "../tasks/row-validation.md"]) == 0
+    assert run_dir_for(repo, "row-validation").exists()
+    assert not (repo / "sub" / ".git").exists()
+
+
+def test_untracked_task_file_is_excluded(repo, monkeypatch):
+    (repo / "tasks" / "new.md").write_text("# New\n")
+    monkeypatch.setattr("orch.cli._build_engine", lambda *a: None)
+    assert main(["run", "tasks/new.md", "--target", str(repo)]) == 0
+    assert "tasks/new.md" in (repo / ".git" / "info" / "exclude").read_text().splitlines()
+    assert subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True).stdout == ""
+
+
+def test_task_outside_repo_rejected(repo, tmp_path_factory, capsys):
+    outside = tmp_path_factory.mktemp("o") / "t.md"
+    outside.write_text("# t\n")
+    assert main(["run", str(outside), "--target", str(repo)]) == 1
+    assert "inside the repo" in capsys.readouterr().err
+
+
+def test_status_shows_budget_zero(repo, capsys):
+    store = RunStore(run_dir_for(repo, "row-validation"))
+    store.save(RunState(slug="row-validation", task_path="t", title="x", state=State.REVIEWING, branch="b",
+                        budget_override=0))
+    main(["status", "row-validation", "--target", str(repo)])
+    assert "0 / 0" in capsys.readouterr().out

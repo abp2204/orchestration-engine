@@ -31,11 +31,21 @@ def _fail(msg: str) -> int:
     return 1
 
 
-def _ensure_excluded(target: Path) -> None:
-    excl = target / ".git" / "info" / "exclude"
+def _repo_root(path: str) -> Path:
+    """The top of the git repo containing `path` (falls back to the path itself)."""
+    p = Path(path).resolve()
+    try:
+        return Path(Git(p).cmd(["git", "rev-parse", "--show-toplevel"], p).strip())
+    except (CmdError, OSError):
+        return p
+
+
+def _ensure_excluded(target: Path, extra: tuple[str, ...] = ()) -> None:
+    excl = Path(Git(target).cmd(["git", "rev-parse", "--git-path", "info/exclude"], target).strip())
+    excl = excl if excl.is_absolute() else target / excl
     excl.parent.mkdir(parents=True, exist_ok=True)
     have = excl.read_text().splitlines() if excl.exists() else []
-    missing = [e for e in EXCLUDES if e not in have]
+    missing = [e for e in (*EXCLUDES, *extra) if e not in have]
     if missing:
         with excl.open("a") as f:
             f.write(("\n" if have and have[-1] else "") + "\n".join(missing) + "\n")
@@ -81,11 +91,16 @@ def _drive(engine: Engine) -> int:
 
 
 def cmd_run(args) -> int:
-    target = Path(args.target).resolve()
+    target = _repo_root(args.target)
     cfg = load_config(target)
     git = Git(target)
     task = Path(args.task)
-    rel = task if not task.is_absolute() else task.relative_to(target)
+    base = Path.cwd() if args.target == "." else target  # relative to where you are, or to --target
+    task = (task if task.is_absolute() else base / task).resolve()
+    try:
+        rel = task.relative_to(target)
+    except ValueError:
+        return _fail(f"the task file must be inside the repo ({target})")
     slug = rel.stem.lower()
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug):
         return _fail(f"task file name {rel.name!r} must be lowercase letters, digits and dashes")
@@ -101,7 +116,12 @@ def cmd_run(args) -> int:
     store = RunStore(run_dir_for(target, slug))
     if store.exists():
         return _fail(f"a run for {slug} already exists; use `orch resume {slug}`")
-    _ensure_excluded(target)
+    tracked = True
+    try:
+        git.cmd(["git", "ls-files", "--error-unmatch", rel.as_posix()], target)
+    except CmdError:
+        tracked = False
+    _ensure_excluded(target, () if tracked else (rel.as_posix(),))
     title = slug
     if (target / rel).exists():
         title = next((l[2:].strip() for l in (target / rel).read_text().splitlines() if l.startswith("# ")), slug)
@@ -115,7 +135,7 @@ def cmd_run(args) -> int:
 
 
 def _existing(args) -> tuple[Path, RunStore] | None:
-    target = Path(args.target).resolve()
+    target = _repo_root(args.target)
     store = RunStore(run_dir_for(target, args.slug))
     return (target, store) if store.exists() else None
 
@@ -139,9 +159,18 @@ def cmd_resume(args) -> int:
     if not found:
         return _fail(f"no run named {args.slug}")
     target, store = found
+    _ensure_excluded(target)
+    st = store.load()
+    resume_state = st.failed_from if st.state == State.NEEDS_HUMAN_ATTENTION else st.state
+    if resume_state not in (State.BRAINSTORMING, State.AWAITING_PLAN_APPROVAL, State.BRANCH_CREATED, None):
+        git = Git(target)
+        if git.current_branch() != st.branch:
+            return _fail(f"switch to {st.branch} before resuming (currently on {git.current_branch()})")
+        if git.dirty_paths():
+            return _fail("the repo has uncommitted changes; commit them (then use --accept) or discard them")
     engine = _build_engine(target, store, load_config(target), args.no_tmux)
     if engine.st.state == State.NEEDS_HUMAN_ATTENTION:
-        engine.reopen(args.budget)
+        engine.reopen(args.budget, accept=args.accept)
     elif args.budget is not None:
         engine.st.budget_override = args.budget
         store.save(engine.st)
@@ -149,14 +178,15 @@ def cmd_resume(args) -> int:
 
 
 def cmd_status(args) -> int:
-    target = Path(args.target).resolve()
+    target = _repo_root(args.target)
     runs = target / ".orch" / "runs"
     if args.slug:
         store = RunStore(run_dir_for(target, args.slug))
         if not store.exists():
             return _fail(f"no run named {args.slug}")
         st = store.load()
-        console.print(_status_panel(st, store, st.budget_override or load_config(target).revision_budget))
+        budget = st.budget_override if st.budget_override is not None else load_config(target).revision_budget
+        console.print(_status_panel(st, store, budget))
         return 0
     table = Table(title="orch runs")
     for col in ("slug", "state", "revision", "PR", "reason"):
@@ -192,6 +222,8 @@ def main(argv: list[str] | None = None) -> int:
     p = with_target(sub.add_parser("resume", help="continue a run, or reopen one that needs attention"))
     p.add_argument("slug")
     p.add_argument("--budget", type=int, default=None, help="new total repair-round budget")
+    p.add_argument("--accept", action="store_true",
+                   help="you fixed the stopped step by hand and committed; continue without rerunning the agent")
     p.add_argument("--no-tmux", action="store_true")
     p.set_defaults(fn=cmd_resume)
 

@@ -65,3 +65,62 @@ def test_pretty_logs_raw_lines(tmp_path):
     assert r.returncode == 0
     assert len(log.read_text().splitlines()) == 3
     assert "hello" in r.stdout and "Bash" in r.stdout and "not json at all" in r.stdout
+
+
+def test_subprocess_runner_kills_agent_on_ctrl_c(tmp_path, monkeypatch):
+    import pytest
+    import orch.runners as runners
+
+    killed = []
+
+    class FakeProc:
+        pid = 4242
+
+        def wait(self, timeout=None):
+            if not killed:
+                raise KeyboardInterrupt
+            return 0
+
+    monkeypatch.setattr(runners.subprocess, "Popen", lambda *a, **k: FakeProc())
+    monkeypatch.setattr(runners.os, "killpg", lambda pid, sig: killed.append(pid))
+    with pytest.raises(KeyboardInterrupt):
+        SubprocessRunner().run("implementer", "hi", tmp_path, {}, 10, tmp_path / "a.log")
+    assert killed == [4242]
+
+
+def test_tmux_runner_kills_pane_on_ctrl_c(tmp_path, monkeypatch):
+    import pytest
+    import orch.runners as runners
+
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append(argv)
+        class R:
+            stdout = "%9\n"
+            returncode = 0
+        return R()
+
+    def interrupt(_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runners.subprocess, "run", fake_run)
+    monkeypatch.setattr(runners.time, "sleep", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        runners.TmuxRunner("orch", 0.01).run("implementer", "hi", tmp_path, {}, 10, tmp_path / "a.log")
+    assert ["tmux", "kill-pane", "-t", "%9"] in calls
+
+
+def test_tmux_runner_notices_dead_pane(tmp_path, monkeypatch):
+    import orch.runners as runners
+
+    def fake_run(argv, **kw):
+        class R:
+            stdout = "%9\n" if argv[1] == "split-window" else "%1\n"  # list-panes no longer shows %9
+            returncode = 0
+        return R()
+
+    monkeypatch.setattr(runners.subprocess, "run", fake_run)
+    monkeypatch.setattr(runners.time, "sleep", lambda s: None)
+    r = runners.TmuxRunner("orch", 0.01).run("brainstorm", "hi", tmp_path, {}, None, tmp_path / "a.log")
+    assert r.exit_code is None and r.timed_out is False

@@ -53,3 +53,10 @@ def test_timeline_last_ten():
     md = render_attention(run("revision budget spent"), evs, None, None, [], None, budget=2)
     ends = [l.rsplit(" — ", 1)[-1] for l in md.splitlines() if " — n" in l]
     assert ends == [f"n{i}" for i in range(2, 12)]
+
+
+def test_agent_step_failure_offers_accept():
+    md = render_attention(run("no commits", S.IMPLEMENTING), [], None, None, [], None, budget=2)
+    assert "`orch resume row-validation --accept`" in md
+    md2 = render_attention(run("revision budget spent"), [], REVIEW, None, [], None, budget=2)
+    assert "--accept" not in md2
