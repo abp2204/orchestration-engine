@@ -1,0 +1,58 @@
+"""A readable report for the human, written whenever a run stops in NEEDS_HUMAN_ATTENTION."""
+
+from pathlib import Path
+
+from orch.handoffs import ReviewHandoff
+from orch.store import EventRecord, RunState
+
+RETRYABLE = ("tests failed", "no commits", "protected path changed", "invalid handoff", "agent exited")
+
+
+def _decisions(run: RunState, budget: int) -> list[str]:
+    reason = run.reason or ""
+    resume = f"orch resume {run.slug}"
+    out = []
+    if reason.startswith("revision budget spent") or "budget spent" in reason:
+        out.append(f"Grant one more repair round: `{resume} --budget {budget + 1}`")
+    if reason.startswith(RETRYABLE) or reason.endswith("timed out"):
+        out.append(f"Fix it by hand (commit on `{run.branch}`), then retry this step: `{resume}`")
+    if not out:
+        out.append(f"Investigate, then retry: `{resume}`")
+    if run.pr_number:
+        out.append(f"Abandon: close PR #{run.pr_number} and delete branch `{run.branch}`")
+    else:
+        out.append(f"Abandon: delete branch `{run.branch}`")
+    return [f"- [ ] {d}" for d in out]
+
+
+def render_attention(run: RunState, events: list[EventRecord], last_review: ReviewHandoff | None,
+                     test_tail: str | None, log_paths: list[Path], pr_url: str | None, budget: int) -> str:
+    parts = [f"# Needs your attention: {run.title}", "## What happened"]
+    happened = [
+        f"- **Reason:** {run.reason}",
+        f"- **Stopped in:** `{run.failed_from}`",
+        f"- **Revision {run.revision} of {budget}**",
+        f"- **Branch:** `{run.branch}`",
+    ]
+    if run.pr_number:
+        happened.append(f"- **PR:** {pr_url or '#' + str(run.pr_number)}")
+    parts.append("\n".join(happened))
+
+    evidence = []
+    if last_review and last_review.blocking:
+        evidence.append("Blocking findings from the last review:\n")
+        for f in last_review.blocking:
+            loc = f"{f.file}:{f.line}" if f.line is not None else f.file
+            evidence.append(f"- `{loc}` — {f.summary}" + (f" (repro: {f.repro})" if f.repro else ""))
+    if test_tail:
+        evidence.append(f"\nLast test output:\n\n```\n{test_tail.strip()}\n```")
+    if log_paths:
+        evidence.append("\nAgent logs:\n\n" + "\n".join(f"- `{p}`" for p in log_paths))
+    parts += ["## Evidence", "\n".join(evidence).strip() or "_No extra evidence recorded._"]
+
+    parts += ["## Decisions", "\n".join(_decisions(run, budget))]
+
+    timeline = [f"- {e.at:%H:%M} `{e.from_state}` → `{e.to_state}` ({e.event}, {e.actor}, rev {e.revision})"
+                + (f" — {e.note}" if e.note else "") for e in events[-10:]]
+    parts += ["## Timeline", "\n".join(timeline) or "_No events._"]
+    return "\n\n".join(parts) + "\n"
