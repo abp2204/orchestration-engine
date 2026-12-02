@@ -37,6 +37,11 @@ budget spent, a `gh` failure), the run stops in `NEEDS_HUMAN_ATTENTION`. It writ
 `orch-attention/<task>.md` with what happened, the evidence, and the commands for each decision,
 such as `orch resume my-task --budget 3`.
 
+Every PR body opens with a **Reviewer guide**. It lists the files to read in order, with why and the size
+of each change, from the implementer's required `## Reading order`. After a repair, it also shows what changed
+since the failed review. Read it next to the VS Code GitHub Pull Requests extension and mark each file
+viewed as you go.
+
 Other commands: `orch status [task]`, `orch resume <task>`.
 
 ## Enforcement
