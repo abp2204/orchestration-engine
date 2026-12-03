@@ -3,7 +3,7 @@ import stat
 import subprocess
 import sys
 
-from orch.runners import SubprocessRunner, build_claude_cmd
+from orch.runners import KICKOFF, SubprocessRunner, build_claude_cmd
 
 
 def _fake_claude(tmp_path, body):
@@ -28,6 +28,7 @@ def test_build_cmd_interactive_appends_prompt(tmp_path):
     cmd = build_claude_cmd("brainstorm", pf, tmp_path / "s.json", interactive=True)
     assert "-p" not in cmd
     assert cmd[cmd.index("--append-system-prompt") + 1] == "ask questions"
+    assert cmd[-1] == KICKOFF  # first user message, so the agent speaks first
 
 
 def test_subprocess_runner_timeout(tmp_path, monkeypatch):

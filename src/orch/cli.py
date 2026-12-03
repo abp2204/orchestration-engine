@@ -51,6 +51,9 @@ def _ensure_excluded(target: Path, extra: tuple[str, ...] = ()) -> None:
             f.write(("\n" if have and have[-1] else "") + "\n".join(missing) + "\n")
 
 
+PANEL_WIDTH = 76
+
+
 def _status_panel(st: RunState, store: RunStore, budget: int) -> Panel:
     head = Table.grid(padding=(0, 2))
     head.add_row("State", f"[{STYLE.get(st.state, 'bold yellow')}]{st.state}[/]")
@@ -69,7 +72,9 @@ def _status_panel(st: RunState, store: RunStore, budget: int) -> Panel:
         hint = "\n[blue]Ready for your review on GitHub. Merge when satisfied.[/]"
     elif st.state == State.NEEDS_HUMAN_ATTENTION:
         hint = f"\n[red]See orch-attention/{st.slug}.md for what to decide.[/]"
-    return Panel(Group(head, "", log, hint), title=f"orch · {st.title}", border_style="cyan")
+    # Capped width: tmux re-wraps a full-width box into broken lines when an agent pane splits it.
+    return Panel(Group(head, "", log, hint), title=f"orch · {st.title}", border_style="cyan",
+                 width=min(console.width, PANEL_WIDTH))
 
 
 def _build_engine(target: Path, store: RunStore, cfg: OrchConfig, no_tmux: bool) -> RunState:

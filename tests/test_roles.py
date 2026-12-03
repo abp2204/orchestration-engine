@@ -41,3 +41,8 @@ def test_brainstorm_prompt_names_task():
 def test_implementer_prompt_asks_for_reading_order():
     p = implementer_prompt("# PRD", Path("/h"), None)
     assert "## Reading order" in p
+
+
+def test_brainstorm_prompt_gives_exit_and_approve_steps():
+    p = brainstorm_prompt(Path("docs/PRD.md"))
+    assert "/exit" in p and "orch approve prd" in p

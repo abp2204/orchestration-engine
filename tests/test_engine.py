@@ -407,3 +407,16 @@ def test_pr_body_has_reviewer_guide_and_since_review(env):
     assert "| 2 | `app.py` |" in body
     assert "### Changed since review 0" in body and "- `other.py`" in body
     assert "| 1 | `docs/tasks/t.md` |" in body and "approved task" in body
+
+
+def test_brainstormed_tracked_task_file_committed_on_branch(env):
+    repo, store = env
+    (repo / "tasks" / "t.md").write_text(PRD + "- Flag duplicate targets\n")  # brainstorm rewrote it
+    eng, runner, _ = make_engine(repo, store, {("implementer", 1): implement()})
+    eng.step()  # AWAITING_PLAN_APPROVAL -> BRANCH_CREATED
+    eng.step()  # BRANCH_CREATED -> IMPLEMENTING
+    assert eng.st.state == S.IMPLEMENTING
+    assert Git(repo).dirty_paths() == []
+    shown = subprocess.run(["git", "show", "--name-only", "--format=", "HEAD"], cwd=repo,
+                           capture_output=True, text=True, check=True).stdout.split()
+    assert "tasks/t.md" in shown and Git(repo).current_branch() == "feat/t"

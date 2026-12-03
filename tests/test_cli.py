@@ -1,4 +1,5 @@
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -187,3 +188,12 @@ def test_status_shows_budget_zero(repo, capsys):
                         budget_override=0))
     main(["status", "row-validation", "--target", str(repo)])
     assert "0 / 0" in capsys.readouterr().out
+
+
+def test_status_panel_fits_tmux_main_pane():
+    from orch.cli import _status_panel, PANEL_WIDTH
+    from rich.console import Console
+    c = Console(width=210, record=True)
+    st = RunState(slug="s", task_path="t", title="x", state=State.AWAITING_PLAN_APPROVAL, branch="b")
+    c.print(_status_panel(st, RunStore(Path("/nonexistent")), 2))
+    assert max(len(l) for l in c.export_text().splitlines()) <= PANEL_WIDTH <= 80

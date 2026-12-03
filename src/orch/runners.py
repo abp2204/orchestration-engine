@@ -25,11 +25,15 @@ class AgentRunner(Protocol):
             log_path: Path, interactive: bool = False) -> AgentResult: ...
 
 
+KICKOFF = "Start now: read the task file if it exists, then ask me your first question."
+
+
 def build_claude_cmd(role: Role, prompt_file: Path, settings_file: Path, interactive: bool) -> list[str]:
-    """Headless runs read the prompt on stdin; interactive runs get it as an appended system prompt."""
+    """Headless runs read the prompt on stdin; interactive runs get it as an appended system prompt
+    plus a first user message, so the agent starts talking instead of waiting at an empty prompt."""
     if interactive:
         return ["claude", "--settings", str(settings_file),
-                "--append-system-prompt", Path(prompt_file).read_text()]
+                "--append-system-prompt", Path(prompt_file).read_text(), KICKOFF]
     return ["claude", "-p", "--settings", str(settings_file), "--permission-mode", "bypassPermissions",
             "--output-format", "stream-json", "--verbose"]
 
