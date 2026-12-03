@@ -10,16 +10,29 @@ from orch.guard import Role
 from orch.handoffs import Finding, ReviewHandoff
 
 
-def settings_for(role: Role) -> dict:
-    command = f"{shlex.quote(sys.executable)} -I -m orch.guard {role}"
-    return {
+ALLOW = {"implementer": ["Bash", "Edit", "Write", "MultiEdit", "NotebookEdit"],
+         "reviewer": ["Bash", "Write"], "brainstorm": ["Edit", "Write"]}
+
+
+def settings_for(role: Role, interactive: bool = False) -> dict:
+    """The guard on every mutating tool call; for interactive panes also the done/steer signals and
+    allow rules, so the agent never stops on a permission prompt (the guard is the real gate)."""
+    py = shlex.quote(sys.executable)
+    settings = {
         "hooks": {
             "PreToolUse": [
                 {"matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit",
-                 "hooks": [{"type": "command", "command": command}]}
+                 "hooks": [{"type": "command", "command": f"{py} -I -m orch.guard {role}"}]}
             ]
         }
     }
+    if interactive:
+        settings["hooks"]["Stop"] = [{"hooks": [{"type": "command", "command": f"{py} -I -m orch.signals stop"}]}]
+        if role != "brainstorm":  # brainstorming is all human input; only steering of a working agent is logged
+            settings["hooks"]["UserPromptSubmit"] = [
+                {"hooks": [{"type": "command", "command": f"{py} -I -m orch.signals prompt"}]}]
+        settings["permissions"] = {"allow": ALLOW[role]}
+    return settings
 
 
 def _template(name: str) -> str:
@@ -33,7 +46,8 @@ def _finding_line(f: Finding) -> str:
 
 
 def implementer_prompt(prd: str, handoff_dir: Path, findings: list[Finding] | None,
-                       test_failure: str | None = None, protected: list[str] | None = None) -> str:
+                       test_failure: str | None = None, protected: list[str] | None = None,
+                       replanned: bool = False) -> str:
     repair = ""
     if findings:
         repair = ("\n## Repair round\n\nThe reviewer found these problems. Fix every blocking one:\n\n"
@@ -41,6 +55,10 @@ def implementer_prompt(prd: str, handoff_dir: Path, findings: list[Finding] | No
     elif test_failure:
         repair = ("\n## Repair round\n\nThe test suite failed. Make it pass without editing the tests:\n\n"
                   f"```\n{test_failure}\n```\n")
+    elif replanned:
+        repair = ("\n## The plan changed\n\nThis branch already has work toward an earlier version of this task, "
+                  "and there may be uncommitted changes from a round that was stopped. Update the work to match "
+                  "the task above: keep what still fits, change or remove what doesn't, and commit.\n")
     return _template("implementer").format(
         prd=prd, protected=", ".join(protected or ["tests/"]), repair=repair, handoff_dir=handoff_dir)
 
@@ -54,5 +72,9 @@ def reviewer_prompt(prd: str, pr_number: int, handoff_dir: Path, revision: int,
         schema=json.dumps(ReviewHandoff.model_json_schema(), indent=2))
 
 
-def brainstorm_prompt(task_path: Path) -> str:
-    return _template("brainstorm").format(task_path=task_path, slug=Path(task_path).stem.lower())
+def brainstorm_prompt(task_path: Path, replan_note: str = "") -> str:
+    replan = ""
+    if replan_note:
+        replan = ("\n## This is a replan\n\nThe user stopped a run in progress to change the plan. "
+                  f"{replan_note} Start by asking what they want to change, then update the file.\n")
+    return _template("brainstorm").format(task_path=task_path, slug=Path(task_path).stem.lower(), replan=replan)

@@ -1,8 +1,9 @@
 # orchestration-engine
 
-`orch` takes one approved task to one documented pull request. It runs headless Claude Code
-agents (an implementer and an independent reviewer) through a state machine that only the
-orchestrator controls. Agents reason and edit. The orchestrator moves the state, git holds the
+`orch` takes one approved task to one documented pull request. It runs Claude Code agents (an
+implementer and an independent reviewer) through a state machine that only the orchestrator
+controls. In tmux, every agent is a live Claude Code session in its own pane that you can watch
+and type into. Agents reason and edit. The orchestrator moves the state, git holds the
 history, and you make the decisions: approving the plan and merging.
 
 ## Install (once, works from any folder)
@@ -17,9 +18,9 @@ Needs `git`, `gh` (logged in), `tmux`, and `claude` (Claude Code) on PATH.
 
 ```bash
 cd ~/some/project            # any git repo, clean, on its base branch
-tmux new -s orch             # optional: agents get their own live panes
+tmux new -s orch             # recommended: every agent gets a live pane you can type into
 orch run tasks/my-task.md    # or: orch run tasks/idea.md --brainstorm
-orch approve my-task         # from another pane, once you've read the plan
+y                            # typed in the orch pane: approve the plan (or: orch approve my-task)
 ```
 
 The run then goes through these steps:
@@ -42,7 +43,37 @@ of each change, from the implementer's required `## Reading order`. After a repa
 since the failed review. Read it next to the VS Code GitHub Pull Requests extension and mark each file
 viewed as you go.
 
-Other commands: `orch status [task]`, `orch resume <task>`.
+Other commands: `orch status [task]`, `orch resume <task>`, `orch replan <task>`.
+
+## Watching and steering agents (tmux)
+
+The orch pane on the left shows the state, the recent events, and a tmux cheat sheet. Each agent
+gets its own pane on the right, labelled on its border (`implementer r0 - working`, `reviewer r1 -
+done (pane stays open)`). One pane per role: a new round of the same role restarts that pane.
+
+- **Steer** an agent by typing into its pane while it works. What you type is logged and shows on
+  the PR ("Human steered the implementer: …"), and it resets that step's timeout.
+- **Done** means the agent wrote its handoff file (`implementation.md`, `review.json`) during its
+  turn and then stopped (Claude Code's `Stop` hook). Typing to an agent never ends its step, and an
+  agent that stops without a handoff is asked once to finish or to ask you its question plainly.
+- **Turn lock.** Panes stay open after the agent is done so you can scroll back and ask it
+  questions, but once orch moves on, that agent can't run commands or edit files (the `PreToolUse`
+  hook checks `.orch/runs/<task>/turn.json`). It can still read and answer. Nothing you say to an
+  old pane can change the branch behind orch's back.
+- **Approve** by typing `y` in the orch pane. During `--brainstorm`, the brainstorm pane stays open
+  and editable until you approve, so you can keep refining the plan.
+- **Replan** by typing `replan` in the orch pane, or `orch replan <task>` from any terminal (it also
+  reopens a run that stopped in `NEEDS_HUMAN_ATTENTION`). orch interrupts the working agent, locks
+  it, and reopens the brainstorm pane with the current plan. After you approve again, the
+  implementer updates the existing work on the same branch and PR, with a fresh revision budget.
+  The previous plan's reviews are archived under `.orch/runs/<task>/handoffs/plan-N/`.
+
+The first time Claude Code opens a folder it asks whether you trust it. If that dialog appears in
+an agent pane, pick "Yes, I trust this folder"; orch waits. Running `claude` in the repo once
+beforehand avoids it.
+
+Without tmux (`--no-tmux`), the implementer and reviewer run headless (`claude -p`) and print to
+the terminal. Set `interactive_agents = false` in `orch.toml` to get headless panes in tmux too.
 
 ## Enforcement
 
@@ -52,6 +83,7 @@ Agents never control workflow transitions. Each agent runs with a Claude Code `P
 - `gh pr merge`, `gh pr ready`, `gh pr close`, `gh pr review --approve`, and merges through `gh api`
 - `git push`, `checkout`, `switch`, `rebase`, and `reset --hard`
 - commits by the reviewer, and edits to protected paths or orchestrator state
+- any command or edit by an agent whose turn is over (the turn lock above)
 
 The check also catches compound commands such as `cd x && gh pr merge`, `bash -c '…'` and
 `$( … )`. After every agent step, a git diff check catches protected files changed through the shell.
@@ -64,6 +96,7 @@ test_command = ["uv", "run", "pytest", "-q"]
 protected_paths = ["tests/"]          # the implementer may not change these
 review_context = []                   # reference files the reviewer checks the diff against
 revision_budget = 2
+interactive_agents = true             # in tmux: live sessions you can type into
 
 [timeouts]                            # seconds
 implement = 1200

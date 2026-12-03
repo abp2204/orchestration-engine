@@ -31,6 +31,8 @@ class Event(StrEnum):
     MERGED = "MERGED"
     FAILED = "FAILED"
     HUMAN_RESUMED = "HUMAN_RESUMED"
+    REPLAN = "REPLAN"  # human: back to brainstorming, from any state but COMPLETE
+    HUMAN_STEERED = "HUMAN_STEERED"  # log-only: the human typed into an agent's pane
 
 
 class InvalidTransition(Exception):
@@ -55,6 +57,8 @@ TRANSITIONS: dict[tuple[State, Event], State] = {
 
 
 def next_state(state: State, event: Event) -> State:
+    if event is Event.REPLAN and state is not State.COMPLETE:
+        return State.BRAINSTORMING
     if state in TERMINAL:
         raise InvalidTransition(f"{state} is terminal")
     if event is Event.FAILED:

@@ -40,6 +40,11 @@ def _activity_line(rec: EventRecord, reviews: dict[int, ReviewHandoff]) -> str |
         Event.TESTS_FAILED: "Tests failed",
         Event.TESTS_PASSED: "Tests passed",
     }
+    if rec.event == Event.HUMAN_STEERED:
+        role, _, said = rec.note.partition(": ")
+        return f"- **Human steered the {role}**: \u201c{said}\u201d · Revision {rec.revision}"
+    if rec.event == Event.REPLAN:
+        return f"- **Plan changed**: the human sent the run back to brainstorming from {rec.from_state}"
     if rec.event == Event.REVIEW_FAILED:
         review = reviews.get(rec.revision)
         first = review.blocking[0].summary if review and review.blocking else "review failed"

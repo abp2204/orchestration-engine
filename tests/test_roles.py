@@ -43,6 +43,24 @@ def test_implementer_prompt_asks_for_reading_order():
     assert "## Reading order" in p
 
 
-def test_brainstorm_prompt_gives_exit_and_approve_steps():
+def test_brainstorm_prompt_gives_approve_steps_and_keeps_pane():
     p = brainstorm_prompt(Path("docs/PRD.md"))
-    assert "/exit" in p and "orch approve prd" in p
+    assert "orch approve prd" in p and "`y`" in p and "Don't tell them to exit" in p
+    assert "This is a replan" not in p
+    assert "branch `feat/prd`" in brainstorm_prompt(Path("docs/PRD.md"), "Work is on branch `feat/prd`.")
+
+
+def test_interactive_settings_wire_signals_and_allow_rules():
+    s = settings_for("implementer", interactive=True)
+    assert "orch.signals stop" in s["hooks"]["Stop"][0]["hooks"][0]["command"]
+    assert "orch.signals prompt" in s["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+    assert "Bash" in s["permissions"]["allow"]
+    assert "orch.guard implementer" in s["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert "Stop" not in settings_for("implementer")["hooks"]  # headless: exit code is the signal
+    b = settings_for("brainstorm", interactive=True)
+    assert "Bash" not in b["permissions"]["allow"] and "UserPromptSubmit" not in b["hooks"]
+
+
+def test_replanned_implementer_updates_existing_work():
+    p = implementer_prompt("# T", Path("/h"), None, replanned=True)
+    assert "The plan changed" in p

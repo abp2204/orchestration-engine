@@ -16,7 +16,12 @@ workflow step. You write code; you do not decide what happens next.
 {repair}
 ## Handoff (required)
 
-When done, write `{handoff_dir}/implementation.md` with exactly these headings:
+Write the handoff as your very last action, only when everything is committed: writing it tells
+the orchestrator you are finished. The human may type to you in this pane while you work; treat
+their messages as direction from the task owner. If you need their input, ask before you write
+the handoff.
+
+Write `{handoff_dir}/implementation.md` with exactly these headings:
 
 ## Summary
 ## Files changed
