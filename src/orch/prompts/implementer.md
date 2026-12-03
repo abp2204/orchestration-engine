@@ -20,6 +20,11 @@ When done, write `{handoff_dir}/implementation.md` with exactly these headings:
 
 ## Summary
 ## Files changed
+## Reading order
 ## How to verify
+
+Under `## Reading order`, list every file you changed in the order a human reviewer should read
+them, one per line: ``- `path/to/file` — why read it at this point and what to check``. Put the
+file that explains the change first and generated files (lockfiles) last or leave them out.
 
 The orchestrator rejects a missing or incomplete handoff.

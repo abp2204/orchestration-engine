@@ -46,7 +46,7 @@ def test_impl_missing_heading_names_it(tmp_path):
 
 
 def test_impl_ok_returns_text(tmp_path):
-    text = "## Summary\nx\n## Files changed\n- a\n## How to verify\nrun it\n"
+    text = "## Summary\nx\n## Files changed\n- a\n## Reading order\n- `a` — start\n## How to verify\nrun it\n"
     p = tmp_path / "implementation.md"
     p.write_text(text)
     assert load_implementation(p) == text
@@ -55,3 +55,34 @@ def test_impl_ok_returns_text(tmp_path):
 def test_missing_impl_file_raises(tmp_path):
     with pytest.raises(HandoffError):
         load_implementation(tmp_path / "implementation.md")
+
+
+READING = """## Summary
+x
+## Files changed
+- a
+## Reading order
+1. `src/states.py` — the transition table everything else uses
+- `src/engine.py`: handlers, check the budget logic
+- `tests/test_engine.py` - scenarios
+- not a file line
+## How to verify
+run
+"""
+
+
+def test_impl_requires_reading_order(tmp_path):
+    p = tmp_path / "implementation.md"
+    p.write_text("## Summary\nx\n## Files changed\n- a\n## How to verify\nrun\n")
+    with pytest.raises(HandoffError) as err:
+        load_implementation(p)
+    assert "## Reading order" in str(err.value)
+
+
+def test_parse_reading_order():
+    from orch.handoffs import parse_reading_order
+    assert parse_reading_order(READING) == [
+        ("src/states.py", "the transition table everything else uses"),
+        ("src/engine.py", "handlers, check the budget logic"),
+        ("tests/test_engine.py", "scenarios"),
+    ]

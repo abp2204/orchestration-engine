@@ -12,8 +12,8 @@ from orch.attention import render_attention
 from orch.config import OrchConfig
 from orch.gitops import CmdError, Git, GitHub
 from orch.guard import is_protected
-from orch.handoffs import HandoffError, ReviewHandoff, load_implementation, load_review
-from orch.pr_body import acceptance_from_prd, render_pr_body
+from orch.handoffs import HandoffError, ReviewHandoff, load_implementation, load_review, parse_reading_order
+from orch.pr_body import acceptance_from_prd, render_pr_body, render_reviewer_guide
 from orch.roles import brainstorm_prompt, implementer_prompt, reviewer_prompt
 from orch.runners import AgentResult, AgentRunner
 from orch.states import TERMINAL, Event, State, next_state
@@ -160,10 +160,20 @@ class Engine:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(md)
 
+    def _guide(self, impl_md: str) -> str:
+        since = None
+        if self.st.last_reviewed and self.st.last_reviewed[1] != self.git.head():
+            rev, head = self.st.last_reviewed
+            since = (rev, self.git.changed_paths(head))
+        task_doc = (f"docs/tasks/{self.st.slug}.md", "the approved task (PRD): what this PR must do")
+        order = [task_doc, *parse_reading_order(impl_md)]
+        return render_reviewer_guide(order, self.git.numstat(self.cfg.base_branch), since)
+
     def _body_file(self) -> Path:
         impl = self.hd / "implementation.md"
-        body = render_pr_body(self.st.title, impl.read_text() if impl.exists() else "",
-                              acceptance_from_prd(self._prd()), self.store.events(), self._reviews())
+        impl_md = impl.read_text() if impl.exists() else ""
+        body = render_pr_body(self.st.title, impl_md, acceptance_from_prd(self._prd()), self.store.events(),
+                              self._reviews(), guide=self._guide(impl_md))
         path = self.hd / "pr_body.md"
         path.write_text(body)
         return path
@@ -299,6 +309,8 @@ class Engine:
                     return self._failing(f"invalid handoff: {e}")
                 prompt += f"\n\nYour previous review.json was rejected: {e}\nWrite a valid one."
         shutil.copy(path, self.hd / f"review-r{self.st.revision}.json")
+        if review.verdict == "fail":  # the guide then shows what the repair changed in response
+            self.st.last_reviewed = (self.st.revision, self.git.head())
         self._post_review(review)
         if review.verdict == "pass":
             return Event.REVIEW_PASSED, "reviewer", ""

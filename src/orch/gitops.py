@@ -61,6 +61,16 @@ class Git:
         both the old and the new path."""
         return [p for p in self._git("diff", "--name-only", "--no-renames", f"{since}...HEAD").splitlines() if p]
 
+    def numstat(self, since: str) -> dict[str, tuple[int, int]]:
+        """Lines (added, deleted) per file changed since `since`; binary files count as (0, 0)."""
+        out = {}
+        for line in self._git("diff", "--numstat", "--no-renames", f"{since}...HEAD").splitlines():
+            parts = line.split("\t")
+            if len(parts) == 3:
+                add, dele, path = parts
+                out[path] = (int(add) if add.isdigit() else 0, int(dele) if dele.isdigit() else 0)
+        return out
+
     def dirty_paths(self) -> list[str]:
         """Uncommitted changes, untracked files included (git's exclude rules still apply)."""
         out = []

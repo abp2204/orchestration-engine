@@ -97,3 +97,16 @@ def test_commit_count_and_changed_paths_real_repo(tmp_path):
     assert git.is_clean()
     (tmp_path / "b.txt").write_text("changed")
     assert not git.is_clean()
+
+
+def test_numstat_real_repo(tmp_path):
+    _git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "a.txt").write_text("a\n")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a")
+    git = Git(tmp_path)
+    git.ensure_branch("feat/x", "main")
+    (tmp_path / "a.txt").write_text("b\nc\n")
+    (tmp_path / "img.bin").write_bytes(b"\x00\x01\x02")
+    git.add_commit(["a.txt", "img.bin"], "change")
+    assert git.numstat("main") == {"a.txt": (2, 1), "img.bin": (0, 0)}
