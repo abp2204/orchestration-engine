@@ -62,6 +62,8 @@ viewed as you go.
 | `orch rerun <run>` | Start the task over as a new run (cancels the old one if it's still open) |
 | `orch revert <run>` | Undo a merged run: opens a PR that reverts its merge commit, for you to merge |
 | `orch doctor` | Check everything a run needs before you start |
+| `orch tips [on\|off]` | Show or hide the tmux tips in the orch pane; remembered across runs (`~/.config/orch/settings.json`) |
+| `orch help` | Every command with one line each (also: type `help` in the orch pane, or run bare `orch`) |
 
 **Ctrl-C** in the orch pane pauses the run: agents are interrupted (their panes stay), the run
 keeps its state, and orch prints the resume, replan and cancel commands. A paused implementer's
@@ -85,6 +87,8 @@ done (pane stays open)`). One pane per role: a new round of the same role restar
 - **Approve** by typing `y` in the orch pane. During `--brainstorm`, the brainstorm pane stays open
   and editable until you approve, so you can keep refining the plan.
 - **Cancel** by typing `cancel` in the orch pane, or `orch cancel <task>`.
+- **Tips and help**: type `tips` in the orch pane to hide or show the tmux tip sheet (it stays that
+  way for later runs), and `help` to list every command.
 - **Replan** by typing `replan` in the orch pane, or `orch replan <task>` from any terminal (it also
   reopens a run that stopped in `NEEDS_HUMAN_ATTENTION`). orch interrupts the working agent, locks
   it, and reopens the brainstorm pane with the current plan. After you approve again, the

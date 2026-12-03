@@ -26,9 +26,11 @@ def repo(tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def no_driving(monkeypatch):
-    """CLI tests never drive a real engine (it would wait for agents and approval)."""
+def no_driving(monkeypatch, tmp_path_factory):
+    """CLI tests never drive a real engine (it would wait for agents and approval), and keep user
+    settings in a temp folder."""
     monkeypatch.setattr("orch.cli._drive", lambda engine: 0)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.mktemp("config")))
 
 
 def run_cli(repo, *args):
@@ -483,3 +485,49 @@ def test_ctrl_c_pauses_with_resume_hint(repo, capsys):
     out = " ".join(capsys.readouterr().out.split())
     assert "orch resume row-validation" in out and "orch cancel row-validation" in out
     assert not store.pid_path.exists()
+
+
+
+# ---- help and tips -----------------------------------------------------------------------------
+
+def test_help_lists_every_command(capsys):
+    assert main(["help"]) == 0
+    out = capsys.readouterr().out
+    for cmd in ("run", "approve", "status", "resume", "replan", "cancel", "rerun", "revert", "doctor", "tips"):
+        assert f"orch {cmd}" in out
+    assert main([]) == 0 and "orch run" in capsys.readouterr().out  # bare `orch` shows help too
+
+
+def _panel_text(live=True):
+    from orch.cli import _status_panel
+    from rich.console import Console
+    c = Console(width=100, record=True)
+    st = RunState(slug="s", task_path="t", title="x", state=State.IMPLEMENTING, branch="b")
+    c.print(_status_panel(st, RunStore(Path("/nonexistent")), 2, live=live))
+    return c.export_text()
+
+
+def test_tips_toggle_persists(capsys):
+    assert "zoom pane" in _panel_text()
+    assert main(["tips", "off"]) == 0
+    assert "zoom pane" not in _panel_text() and "help" in _panel_text()
+    assert main(["tips"]) == 0 and "off" in capsys.readouterr().out
+    assert main(["tips", "on"]) == 0
+    assert "zoom pane" in _panel_text()
+
+
+def test_orch_pane_commands(repo, capsys):
+    from orch.cli import _pane_command
+    store = _stopped_run(repo, state=State.IMPLEMENTING)
+    redraws = []
+    _pane_command(store, "tips\n", lambda: redraws.append(1))
+    assert redraws == [1] and "zoom pane" not in _panel_text()
+    _pane_command(store, "orch tips on", lambda: redraws.append(1))
+    assert "zoom pane" in _panel_text()
+    _pane_command(store, "help", lambda: None)
+    out = capsys.readouterr().out
+    assert "Type in this pane" in out and "orch doctor" in out
+    _pane_command(store, "frobnicate", lambda: None)
+    assert "Type help" in " ".join(capsys.readouterr().out.split())
+    _pane_command(store, "replan", lambda: None)
+    assert store.has_request("replan")

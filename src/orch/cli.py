@@ -13,6 +13,7 @@ from rich.markdown import Markdown
 from rich.table import Table
 
 from orch import pretty
+from orch import settings as user_settings
 from orch.config import OrchConfig, load_config
 from orch.engine import Engine
 from orch.gitops import CmdError, Git, GitHub
@@ -63,8 +64,46 @@ TMUX_TIPS = """[bold]tmux[/] (press Ctrl-b, let go, then the key)
   %  "  split side/below    c  new window          n  next window
   d     detach (back in: tmux attach)              x  close a pane"""
 
-ORCH_KEYS = ("[bold]Type here[/] + Enter:  [bold]y[/] approve the plan · [bold]replan[/] back to brainstorm"
-             " · [bold]cancel[/] stop for good · Ctrl-C pause")
+ORCH_KEYS = ("[bold]Type here[/] + Enter:  [bold]y[/] approve · [bold]replan[/] · [bold]cancel[/] · "
+             "[bold]tips[/] show/hide tmux tips · [bold]help[/] · Ctrl-C pause")
+
+# (command, one line) for `orch help` and `help` in the orch pane
+SHELL_COMMANDS = [
+    ("orch run <task.md> [--brainstorm] [--branch B]", "start a run (asks which branch; --brainstorm writes the task with you)"),
+    ("orch approve <run>", "approve the plan"),
+    ("orch status [run]", "list runs, or show one"),
+    ("orch resume <run> [--budget N] [--accept]", "continue a paused or stopped run"),
+    ("orch replan <run>", "go back to brainstorming, from any step"),
+    ("orch cancel <run> [--clean]", "stop a run for good (--clean closes its PR, deletes its branch)"),
+    ("orch rerun <run>", "start the task over as a new run"),
+    ("orch revert <run>", "undo a merged run with a revert PR"),
+    ("orch doctor", "check git, GitHub, Claude Code and orch.toml"),
+    ("orch tips [on|off]", "show or hide the tmux tips in the orch pane (remembered)"),
+    ("orch help", "this list"),
+]
+PANE_COMMANDS = [
+    ("y", "approve the plan"),
+    ("replan", "back to brainstorming"),
+    ("cancel", "stop this run for good"),
+    ("tips", "show/hide the tmux tips (remembered)"),
+    ("help", "this list"),
+    ("Ctrl-C", "pause; resume later with orch resume <run>"),
+]
+
+
+def _help_panel(in_pane: bool = False) -> Panel:
+    t = Table(box=None, show_header=False, padding=(0, 1))
+    if in_pane:
+        t.add_row("[bold cyan]Type in this pane[/]", "")
+        for cmd, what in PANE_COMMANDS:
+            t.add_row(f"  [bold]{cmd}[/]", what)
+        t.add_row("", "")
+        t.add_row("[bold cyan]From any terminal[/]", "")
+    for cmd, what in SHELL_COMMANDS:
+        t.add_row(f"  [bold]{cmd}[/]" if in_pane else f"[bold]{cmd}[/]", what)
+    t.add_row("", "")
+    t.add_row("[dim]<run>[/]", "[dim]a run name (see orch status) or its task file[/]")
+    return Panel(t, title="orch commands", border_style="cyan", width=min(console.width, 120))
 
 WORKING = {State.BRAINSTORMING: "brainstorm", State.IMPLEMENTING: "implementer", State.REPAIRING: "implementer",
            State.REVIEWING: "reviewer"}
@@ -107,7 +146,9 @@ def _status_panel(st: RunState, store: RunStore, budget: int, live: bool = False
         log.add_row(f"{e.at:%H:%M:%S}", e.actor, what, e.note[:40])
     parts = [head, "", log, "", _hint(st, live)]
     if live:
-        parts += ["", ORCH_KEYS, "", TMUX_TIPS]
+        parts += ["", ORCH_KEYS]
+        if user_settings.load()["tips"]:
+            parts += ["", TMUX_TIPS]
     # Capped width: tmux re-wraps a full-width box into broken lines when an agent pane splits it.
     return Panel(Group(*parts), title=f"orch · {st.title}", border_style="cyan",
                  width=min(console.width, PANEL_WIDTH))
@@ -148,20 +189,33 @@ def _request(store: RunStore, what: str) -> str:
     return f"[green]Replan requested.[/] orch stops the current step and reopens brainstorming for {st.slug}."
 
 
-def _listen(store: RunStore) -> None:
-    """The orch pane takes typed commands while it runs: y / approve, replan."""
+def _pane_command(store: RunStore, line: str, redraw) -> None:
+    """One line typed into the orch pane while it runs."""
+    word = line.strip().lower().removeprefix("orch ").strip()
+    if word in ("y", "yes", "approve"):
+        console.print(_request(store, "approve"))
+    elif word in ("replan", "cancel"):
+        console.print(_request(store, word))
+    elif word in ("tips", "tips on", "tips off"):
+        on = {"tips on": True, "tips off": False}.get(word, not user_settings.load()["tips"])
+        user_settings.set_value("tips", on)
+        redraw()
+    elif word in ("help", "?", "h"):
+        console.print(_help_panel(in_pane=True))
+    elif word:
+        console.print(f"[yellow]Unknown here: {word!r}.[/] Type [bold]help[/] for the commands.")
+
+
+def _listen(store: RunStore, redraw=lambda: None) -> None:
+    """The orch pane takes typed commands while it runs (see PANE_COMMANDS)."""
     import threading
 
     def loop() -> None:
         for line in sys.stdin:
-            word = line.strip().lower()
-            if word in ("y", "yes", "approve"):
-                console.print(_request(store, "approve"))
-            elif word in ("replan", "cancel"):
-                console.print(_request(store, word))
-            elif word:
-                console.print("Commands here: [bold]y[/] approve the plan · [bold]replan[/] back to brainstorm · "
-                              "[bold]cancel[/] stop for good")
+            try:
+                _pane_command(store, line, redraw)
+            except Exception as e:  # a typo must never take the driver down
+                console.print(f"[red]{e}[/]")
 
     if sys.stdin and sys.stdin.isatty():
         threading.Thread(target=loop, daemon=True).start()
@@ -171,7 +225,7 @@ def _drive(engine: Engine) -> int:
     store = engine.store
     store.pid_path.write_text(str(os.getpid()))
     if isinstance(engine.runner, TmuxRunner):
-        _listen(store)
+        _listen(store, lambda: engine.on_change(store.load()))
     try:
         final = engine.run()
     except KeyboardInterrupt:
@@ -469,6 +523,20 @@ def cmd_resume(args) -> int:
     return _drive(engine)
 
 
+def cmd_help(args) -> int:
+    console.print(_help_panel())
+    return 0
+
+
+def cmd_tips(args) -> int:
+    if args.state:
+        user_settings.set_value("tips", args.state == "on")
+    on = user_settings.load()["tips"]
+    console.print(f"tmux tips in the orch pane: [bold]{'on' if on else 'off'}[/]"
+                  + ("" if args.state else f"  (change: orch tips {'off' if on else 'on'})"))
+    return 0
+
+
 def cmd_doctor(args) -> int:
     from orch.doctor import run_checks
     target = _repo_root(args.target)
@@ -559,6 +627,13 @@ def main(argv: list[str] | None = None) -> int:
     p = with_target(sub.add_parser("doctor", help="check git, GitHub, Claude Code and orch.toml before a run"))
     p.set_defaults(fn=cmd_doctor)
 
+    p = sub.add_parser("tips", help="show or hide the tmux tips in the orch pane (remembered)")
+    p.add_argument("state", nargs="?", choices=["on", "off"])
+    p.set_defaults(fn=cmd_tips)
+
+    p = sub.add_parser("help", help="list every command")
+    p.set_defaults(fn=cmd_help)
+
     p = with_target(sub.add_parser("status", help="list runs, or show one"))
     p.add_argument("slug", nargs="?")
     p.set_defaults(fn=cmd_status)
@@ -567,6 +642,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--log", required=True)
     p.set_defaults(fn=lambda a: pretty.main(["--log", a.log]))
 
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv:
+        return cmd_help(None)
     args = ap.parse_args(argv)
     return args.fn(args)
 
