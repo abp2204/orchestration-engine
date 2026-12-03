@@ -1,7 +1,8 @@
 """Persisted run state (state.json) and the append-only event log (events.jsonl)."""
 
+import json
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -26,6 +27,7 @@ class RunState(BaseModel):
     budget_override: int | None = None
     last_test_failure: str | None = None
     last_reviewed: tuple[int, str] | None = None  # (revision, head) of the last failed review
+    replans: int = 0  # how many times the human sent the run back to brainstorming
 
 
 class EventRecord(BaseModel):
@@ -89,3 +91,49 @@ class RunStore:
     @property
     def log_dir(self) -> Path:
         return self._subdir("logs")
+
+
+    # ---- human requests (approve, replan) -----------------------------------------------
+    # Requests are files, so any shell (or the orch pane) can make one while the engine runs;
+    # only the engine acts on them, between steps, so they never race a transition.
+
+    def request(self, name: str) -> None:
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        (self.run_dir / f"{name}.request").write_text(datetime.now(timezone.utc).isoformat())
+
+    def has_request(self, name: str) -> bool:
+        return (self.run_dir / f"{name}.request").exists()
+
+    def take_request(self, name: str) -> bool:
+        try:
+            (self.run_dir / f"{name}.request").unlink()
+            return True
+        except FileNotFoundError:
+            return False
+
+    # ---- turn lock: which agent may change things right now ------------------------------
+
+    @property
+    def turn_path(self) -> Path:
+        return self.run_dir / "turn.json"
+
+    def set_turn(self, turn_id: str | None, role: str | None, state: str) -> None:
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.turn_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"turn": turn_id, "role": role, "state": state}))
+        os.replace(tmp, self.turn_path)
+
+    @property
+    def pid_path(self) -> Path:
+        return self.run_dir / "orch.pid"
+
+    def orch_alive(self) -> bool:
+        """True while an orch process is driving this run."""
+        try:
+            pid = int(self.pid_path.read_text().strip())
+            os.kill(pid, 0)
+            return True
+        except (FileNotFoundError, ValueError, ProcessLookupError):
+            return False
+        except PermissionError:
+            return True

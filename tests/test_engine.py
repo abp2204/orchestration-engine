@@ -420,3 +420,181 @@ def test_brainstormed_tracked_task_file_committed_on_branch(env):
     shown = subprocess.run(["git", "show", "--name-only", "--format=", "HEAD"], cwd=repo,
                            capture_output=True, text=True, check=True).stdout.split()
     assert "tasks/t.md" in shown and Git(repo).current_branch() == "feat/t"
+
+
+# ---- steerable agents: turn lock, replan, approval requests, steering log -------------------
+
+def _turn(store):
+    return json.loads(store.turn_path.read_text())["turn"]
+
+
+def test_turn_lock_held_only_during_the_agent_turn(env):
+    repo, store = env
+    seen = {}
+
+    def impl(cwd):
+        seen["during"] = _turn(store)
+        return implement()(cwd)
+
+    eng, runner, _ = make_engine(repo, store, {("implementer", 0): impl, ("reviewer", 0): review("pass")})
+    eng.run()
+    assert seen["during"] == runner.envs[0]["ORCH_TURN_ID"] and seen["during"].startswith("implementer-r0-")
+    assert runner.envs[0]["ORCH_EXPECT"].endswith("implementation.md")
+    assert runner.envs[1]["ORCH_EXPECT"].endswith("review.json")
+    assert _turn(store) is None
+
+
+def test_turn_released_even_when_orch_is_interrupted(env):
+    repo, store = env
+
+    def ctrl_c(cwd):
+        raise KeyboardInterrupt
+
+    eng, _, _ = make_engine(repo, store, {("implementer", 0): ctrl_c})
+    with pytest.raises(KeyboardInterrupt):
+        eng.run()
+    assert _turn(store) is None
+
+
+def test_agents_interactive_only_with_a_steerable_runner(env):
+    repo, store = env
+    eng, runner, _ = make_engine(repo, store, {("implementer", 0): implement(), ("reviewer", 0): review("pass")})
+    runner.steerable = True
+    eng.run()
+    assert runner.interactive == [True, True]
+    store.save(store.load().model_copy(update={"state": S.REVIEWING, "pr_number": 1}))
+    eng, runner, _ = make_engine(repo, store, {("reviewer", 0): review("pass")},
+                                 cfg=OrchConfig(test_command=["true"], interactive_agents=False))
+    runner.steerable = True
+    eng.run()
+    assert runner.interactive == [False]
+
+
+def test_steering_is_logged_and_shown_on_the_pr(env):
+    repo, store = env
+    box = {}
+
+    def impl(cwd):
+        Path(str(box["r"].log_path) + ".steer").write_text(
+            json.dumps({"at": "t", "prompt": "use polars,\n not pandas"}) + "\n")
+        return implement()(cwd)
+
+    eng, runner, cmd = make_engine(repo, store, {("implementer", 0): impl, ("reviewer", 0): review("pass")})
+    box["r"] = runner
+    eng.run()
+    steer = [e for e in store.events() if e.event == E.HUMAN_STEERED]
+    assert len(steer) == 1 and steer[0].note == "implementer: use polars, not pandas"
+    assert steer[0].from_state == steer[0].to_state == S.IMPLEMENTING
+    body = (store.handoff_dir / "pr_body.md").read_text()
+    assert "Human steered the implementer" in body and "use polars, not pandas" in body
+
+
+def brainstorm(text):
+    def run(cwd):
+        (cwd / "tasks" / "t.md").write_text(text)
+    return run
+
+
+def test_replan_mid_implementation_reopens_brainstorm_and_keeps_pr(env):
+    repo, store = env
+    box = {}
+    new_prd = PRD + "- Flag duplicate targets\n"
+
+    def impl_then_replan(cwd):
+        (cwd / "app.py").write_text("x = 99\n")  # half-done, uncommitted
+        store.request("replan")
+        assert box["r"].stop_when()
+        return AgentResult(None, False, Path("l"), stopped=True)
+
+    def approve_after(fn):
+        def run(cwd):
+            fn(cwd)
+            store.request("approve")
+        return run
+
+    eng, runner, cmd = make_engine(repo, store, {
+        ("implementer", 0): implement("x = 1\n"),
+        ("reviewer", 0): review("fail", [BLOCK]),
+        ("implementer", 1): impl_then_replan,
+        ("brainstorm", 0): approve_after(brainstorm(new_prd)),
+        ("implementer", 2): implement("x = 3\n"),
+        ("reviewer", 1): review("pass"),
+    })
+    box["r"] = runner
+    final = eng.run()
+    assert final.state == S.COMPLETE and final.replans == 1 and final.revision == 0
+    evs = events(store)
+    i = evs.index(E.REPLAN)
+    assert evs[i:i + 4] == [E.REPLAN, E.PLAN_WRITTEN, E.PLAN_APPROVED, E.BRANCH_READY]
+    assert store.events()[i].from_state == S.REPAIRING
+    assert runner.interrupted == ["t:implementer"]
+    assert "The plan changed" in runner.calls[4][1]  # implementer after replan
+    assert "This is a replan" in runner.calls[3][1] and "PR #1" in runner.calls[3][1]
+    assert len(cmd.called("gh", "pr", "create")) == 1  # same PR, updated
+    assert (repo / "docs" / "tasks" / "t.md").read_text() == new_prd
+    assert (store.handoff_dir / "plan-0" / "review-r0.json").exists()  # old plan's reviews archived
+    assert _turn(store) is None
+
+
+def test_replan_reopens_a_stopped_run(env):
+    repo, store = env
+    eng, _, _ = make_engine(repo, store, {("implementer", 0): lambda cwd: AgentResult(None, True, Path("l"))})
+    assert eng.run().state == S.NEEDS_HUMAN_ATTENTION
+    store.request("replan")
+    store.request("approve")  # stale: must not approve the new plan
+    eng, runner, _ = make_engine(repo, store, {("brainstorm", 0): brainstorm(PRD)})
+    eng.step = (lambda orig: (lambda: orig() if eng.st.state != S.AWAITING_PLAN_APPROVAL else
+                              (_ for _ in ()).throw(StopIteration)))(eng.step)
+    with pytest.raises(StopIteration):
+        eng.run()
+    assert eng.st.state == S.AWAITING_PLAN_APPROVAL and eng.st.reason is None and eng.st.failed_from is None
+    assert not store.has_request("approve")
+    assert _turn(store) == runner.envs[0]["ORCH_TURN_ID"]  # brainstorm can keep refining until approval
+
+
+def test_replan_while_waiting_for_merge(env):
+    repo, store = env
+    store.save(store.load().model_copy(update={"state": S.AWAITING_MERGE_APPROVAL, "pr_number": 1, "revision": 2}))
+    store.request("replan")
+    eng, _, _ = make_engine(repo, store, {}, pr_state="OPEN")
+    st = eng.step()
+    assert st.state == S.BRAINSTORMING and st.revision == 0 and not st.plan_approved
+
+
+def test_replan_never_reopens_a_merged_run(env):
+    repo, store = env
+    store.save(store.load().model_copy(update={"state": S.COMPLETE}))
+    store.request("replan")
+    eng, _, _ = make_engine(repo, store, {})
+    assert eng.step().state == S.COMPLETE
+
+
+def test_brainstorm_keeps_its_turn_until_approval(env):
+    repo, store = env
+    store.save(store.load().model_copy(update={"state": S.BRAINSTORMING, "plan_approved": False}))
+    eng, runner, _ = make_engine(repo, store, {("brainstorm", 0): brainstorm(PRD)})
+    assert eng.step().state == S.AWAITING_PLAN_APPROVAL
+    assert _turn(store) == runner.envs[0]["ORCH_TURN_ID"]
+    assert eng.step().state == S.AWAITING_PLAN_APPROVAL  # still waiting, still editable
+    store.request("approve")
+    assert eng.step().state == S.BRANCH_CREATED
+    assert _turn(store) is None and not store.has_request("approve")
+
+
+def test_approve_during_brainstorm_stops_waiting_only_once_a_task_exists(env):
+    repo, store = env
+    (repo / "tasks" / "t.md").unlink()
+    store.save(store.load().model_copy(update={"state": S.BRAINSTORMING, "plan_approved": False}))
+    box = {}
+
+    def talk(cwd):
+        store.request("approve")
+        assert not box["r"].stop_when()  # nothing to approve yet
+        (cwd / "tasks" / "t.md").write_text("# New title\n")
+        assert box["r"].stop_when()
+        return AgentResult(None, False, Path("l"), stopped=True)
+
+    eng, runner, _ = make_engine(repo, store, {("brainstorm", 0): talk})
+    box["r"] = runner
+    assert eng.step().state == S.AWAITING_PLAN_APPROVAL
+    assert eng.step().state == S.BRANCH_CREATED and eng.st.title == "New title"

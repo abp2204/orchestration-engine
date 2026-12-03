@@ -1,10 +1,11 @@
 import json
+import os
 import subprocess
 import sys
 
 import pytest
 
-from orch.guard import decide
+from orch.guard import decide, turn_decision
 
 PROTECTED = ["tests/", "testdata/", "source.csv"]
 
@@ -169,3 +170,37 @@ def test_protected_entry_without_slash_covers_children(repo):
     cwd, hd = repo
     assert not decide("implementer", write(cwd / "testdata" / "e.json", cwd), hd, ["testdata"]).allow
     assert decide("implementer", write(cwd / "testdatax.py", cwd), hd, ["testdata"]).allow
+
+
+# ---- turn lock ---------------------------------------------------------------------------
+
+def _turn(tmp_path, turn):
+    f = tmp_path / "turn.json"
+    f.write_text(json.dumps({"turn": turn, "role": "implementer", "state": "IMPLEMENTING"}))
+    (tmp_path / "state.json").write_text(json.dumps({"state": "REVIEWING"}))  # orch has moved on
+    return str(f)
+
+
+@pytest.mark.parametrize("tool", ["Bash", "Edit", "Write", "MultiEdit", "NotebookEdit"])
+def test_turn_lock_blocks_changes_after_turn(tmp_path, tool):
+    d = turn_decision(tool, _turn(tmp_path, "implementer-r1-2"), "implementer-r0-1")
+    assert not d.allow and "your turn is over" in d.reason and "REVIEWING" in d.reason
+
+
+@pytest.mark.parametrize("tool", ["Read", "Grep", "Glob"])
+def test_turn_lock_still_lets_agent_read(tmp_path, tool):
+    assert turn_decision(tool, _turn(tmp_path, None), "implementer-r0-1").allow
+
+
+def test_turn_lock_allows_own_turn_and_fails_closed(tmp_path):
+    assert turn_decision("Bash", _turn(tmp_path, "T"), "T").allow
+    assert not turn_decision("Bash", str(tmp_path / "missing.json"), "T").allow
+    assert turn_decision("Bash", None, None).allow  # not launched by orch
+
+
+def test_guard_main_applies_turn_lock(tmp_path):
+    env = {**os.environ, "ORCH_TURN_FILE": _turn(tmp_path, None), "ORCH_TURN_ID": "T",
+           "ORCH_HANDOFF_DIR": str(tmp_path)}
+    r = subprocess.run([sys.executable, "-I", "-m", "orch.guard", "implementer"], env=env, capture_output=True,
+                       text=True, input=json.dumps(bash("ls", tmp_path)))
+    assert r.returncode == 2 and "your turn is over" in r.stderr

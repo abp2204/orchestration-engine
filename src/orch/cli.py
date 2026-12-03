@@ -21,7 +21,10 @@ from orch.store import RunState, RunStore, run_dir_for
 
 console = Console()
 err = Console(stderr=True)
-EXCLUDES = (".orch/", "orch-attention/")
+EXCLUDES = (".orch/", "orch-attention/",
+            # caches that running tests leaves behind; never part of a change, and they would
+            # otherwise trip the "agent left uncommitted changes" check
+            "__pycache__/", "*.py[cod]", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/")
 STYLE = {State.COMPLETE: "green", State.NEEDS_HUMAN_ATTENTION: "bold red",
          State.AWAITING_PLAN_APPROVAL: "bold blue", State.AWAITING_MERGE_APPROVAL: "bold blue"}
 
@@ -53,8 +56,35 @@ def _ensure_excluded(target: Path, extra: tuple[str, ...] = ()) -> None:
 
 PANEL_WIDTH = 76
 
+TMUX_TIPS = """[bold]tmux[/] (press Ctrl-b, let go, then the key)
+  ←↑→↓  move to a pane      z  zoom pane in/out    [  scroll (q quits)
+  %  "  split side/below    c  new window          n  next window
+  d     detach (back in: tmux attach)              x  close a pane"""
 
-def _status_panel(st: RunState, store: RunStore, budget: int) -> Panel:
+ORCH_KEYS = "[bold]Type here[/] + Enter:  [bold]y[/] approve the plan · [bold]replan[/] back to brainstorm"
+
+WORKING = {State.BRAINSTORMING: "brainstorm", State.IMPLEMENTING: "implementer", State.REPAIRING: "implementer",
+           State.REVIEWING: "reviewer"}
+
+
+def _hint(st: RunState, live: bool) -> str:
+    here = "type [bold]y[/] here" if live else f"run [bold]orch approve {st.slug}[/]"
+    if st.state == State.BRAINSTORMING:
+        return f"[blue]Talk to the brainstorm agent in its pane. When the task looks right, {here}.[/]"
+    if st.state == State.AWAITING_PLAN_APPROVAL:
+        return (f"[blue]Review the plan in {st.task_path} (if a brainstorm pane is open you can keep refining "
+                f"it there). To approve, {here}.[/]")
+    if st.state in WORKING:
+        return (f"[yellow]The {WORKING[st.state]} is working. Type into its pane to steer it; "
+                f"orch logs what you say on the PR.[/]")
+    if st.state == State.AWAITING_MERGE_APPROVAL:
+        return "[blue]Ready for your review on GitHub. Merge when satisfied.[/]"
+    if st.state == State.NEEDS_HUMAN_ATTENTION:
+        return f"[red]See orch-attention/{st.slug}.md for what to decide.[/]"
+    return ""
+
+
+def _status_panel(st: RunState, store: RunStore, budget: int, live: bool = False) -> Panel:
     head = Table.grid(padding=(0, 2))
     head.add_row("State", f"[{STYLE.get(st.state, 'bold yellow')}]{st.state}[/]")
     head.add_row("Revision", f"{st.revision} / {budget}")
@@ -64,16 +94,13 @@ def _status_panel(st: RunState, store: RunStore, budget: int) -> Panel:
         head.add_row("Reason", f"[red]{st.reason}[/]")
     log = Table(box=None, show_header=False, padding=(0, 1))
     for e in store.events()[-8:]:
-        log.add_row(f"{e.at:%H:%M:%S}", e.actor, f"{e.from_state} → {e.to_state}", e.note[:50])
-    hint = ""
-    if st.state == State.AWAITING_PLAN_APPROVAL:
-        hint = f"\n[blue]Approve the plan with:[/] orch approve {st.slug}"
-    elif st.state == State.AWAITING_MERGE_APPROVAL:
-        hint = "\n[blue]Ready for your review on GitHub. Merge when satisfied.[/]"
-    elif st.state == State.NEEDS_HUMAN_ATTENTION:
-        hint = f"\n[red]See orch-attention/{st.slug}.md for what to decide.[/]"
+        what = f"→ {e.to_state}" if e.from_state != e.to_state else e.event.replace("_", " ").lower()
+        log.add_row(f"{e.at:%H:%M:%S}", e.actor, what, e.note[:40])
+    parts = [head, "", log, "", _hint(st, live)]
+    if live:
+        parts += ["", ORCH_KEYS, "", TMUX_TIPS]
     # Capped width: tmux re-wraps a full-width box into broken lines when an agent pane splits it.
-    return Panel(Group(head, "", log, hint), title=f"orch · {st.title}", border_style="cyan",
+    return Panel(Group(*parts), title=f"orch · {st.title}", border_style="cyan",
                  width=min(console.width, PANEL_WIDTH))
 
 
@@ -81,17 +108,61 @@ def _build_engine(target: Path, store: RunStore, cfg: OrchConfig, no_tmux: bool)
     runner = TmuxRunner() if (os.environ.get("TMUX") and not no_tmux) else SubprocessRunner()
     engine = Engine(target, store, cfg, runner, Git(target), GitHub(target))
 
+    live = isinstance(runner, TmuxRunner)
+
     def show(st: RunState) -> None:
-        if isinstance(runner, TmuxRunner):
+        if live:
             console.clear()
-        console.print(_status_panel(st, store, engine.budget))
+        console.print(_status_panel(st, store, engine.budget, live=live))
 
     engine.on_change = show
     return engine
 
 
+def _request(store: RunStore, what: str) -> str:
+    """Record a human request for the engine to act on between steps. Returns what to tell the user."""
+    st = store.load()
+    if what == "approve":
+        if st.state not in (State.BRAINSTORMING, State.AWAITING_PLAN_APPROVAL):
+            return f"[red]Nothing to approve:[/] {st.slug} is in {st.state}."
+        target = store.run_dir.parents[2]  # <target>/.orch/runs/<slug>
+        if not (target / st.task_path).exists():
+            return f"[red]Nothing to approve yet:[/] {st.task_path} hasn't been written."
+        store.request("approve")
+        return f"[green]Approved[/] {st.slug}."
+    if st.state == State.COMPLETE:
+        return f"[red]{st.slug} is merged and complete;[/] start a new run instead."
+    store.request("replan")
+    return f"[green]Replan requested.[/] orch stops the current step and reopens brainstorming for {st.slug}."
+
+
+def _listen(store: RunStore) -> None:
+    """The orch pane takes typed commands while it runs: y / approve, replan."""
+    import threading
+
+    def loop() -> None:
+        for line in sys.stdin:
+            word = line.strip().lower()
+            if word in ("y", "yes", "approve"):
+                console.print(_request(store, "approve"))
+            elif word == "replan":
+                console.print(_request(store, "replan"))
+            elif word:
+                console.print("Commands here: [bold]y[/] approve the plan · [bold]replan[/] back to brainstorm")
+
+    if sys.stdin and sys.stdin.isatty():
+        threading.Thread(target=loop, daemon=True).start()
+
+
 def _drive(engine: Engine) -> int:
-    final = engine.run()
+    store = engine.store
+    store.pid_path.write_text(str(os.getpid()))
+    if isinstance(engine.runner, TmuxRunner):
+        _listen(store)
+    try:
+        final = engine.run()
+    finally:
+        store.pid_path.unlink(missing_ok=True)
     return 0 if final.state == State.COMPLETE else 1
 
 
@@ -150,13 +221,28 @@ def cmd_approve(args) -> int:
     if not found:
         return _fail(f"no run named {args.slug}")
     _, store = found
-    st = store.load()
-    if st.state != State.AWAITING_PLAN_APPROVAL:
-        return _fail(f"{args.slug} is in {st.state}, not awaiting plan approval")
-    st.plan_approved = True
-    store.save(st)
-    console.print(f"[green]Approved[/] {args.slug}")
+    msg = _request(store, "approve")
+    console.print(msg)
+    if msg.startswith("[red]"):
+        return 1
+    if not store.orch_alive():
+        console.print(f"orch isn't running for this task; continue with: orch resume {args.slug}")
     return 0
+
+
+def cmd_replan(args) -> int:
+    found = _existing(args)
+    if not found:
+        return _fail(f"no run named {args.slug}")
+    target, store = found
+    msg = _request(store, "replan")
+    console.print(msg)
+    if msg.startswith("[red]"):
+        return 1
+    if store.orch_alive():
+        return 0  # the running orch picks it up within a second or two
+    _ensure_excluded(target)
+    return _drive(_build_engine(target, store, load_config(target), args.no_tmux))
 
 
 def cmd_resume(args) -> int:
@@ -231,6 +317,11 @@ def main(argv: list[str] | None = None) -> int:
                    help="you fixed the stopped step by hand and committed; continue without rerunning the agent")
     p.add_argument("--no-tmux", action="store_true")
     p.set_defaults(fn=cmd_resume)
+
+    p = with_target(sub.add_parser("replan", help="send a run back to brainstorming, from any step"))
+    p.add_argument("slug")
+    p.add_argument("--no-tmux", action="store_true")
+    p.set_defaults(fn=cmd_replan)
 
     p = with_target(sub.add_parser("status", help="list runs, or show one"))
     p.add_argument("slug", nargs="?")

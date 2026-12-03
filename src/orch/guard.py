@@ -1,7 +1,8 @@
 """Claude Code PreToolUse hook. Exit code 2 blocks the tool call and shows the reason to the agent.
 
 Usage (from a role's settings file): python -I -m orch.guard <implementer|reviewer|brainstorm>
-Env: ORCH_HANDOFF_DIR, ORCH_PROTECTED (colon-separated), ORCH_TARGET, ORCH_TASK_PATH.
+Env: ORCH_HANDOFF_DIR, ORCH_PROTECTED (colon-separated), ORCH_TARGET, ORCH_TASK_PATH,
+ORCH_TURN_FILE + ORCH_TURN_ID (the turn lock: an agent may only change things during its own turn).
 """
 
 import json
@@ -247,6 +248,28 @@ def decide(role: Role, payload: dict, handoff_dir: Path, protected: list[str]) -
     return ALLOW
 
 
+def turn_decision(tool: str, turn_file: str | None, turn_id: str | None) -> Decision:
+    """The turn lock. Agent panes stay open for the human, but once orch has moved on, that agent
+    can only read and talk: Bash and file writes are refused, so nothing it does can race a step.
+    Fails closed when the lock file can't be read."""
+    if not turn_file or (tool != "Bash" and tool not in WRITE_TOOLS):
+        return ALLOW
+    try:
+        cur = json.loads(Path(turn_file).read_text())
+    except (OSError, ValueError):
+        return _deny("cannot read orch's turn lock")
+    if cur.get("turn") == turn_id:
+        return ALLOW
+    try:  # the run's live state, for a precise message
+        state = json.loads((Path(turn_file).parent / "state.json").read_text()).get("state")
+    except (OSError, ValueError):
+        state = None
+    where = f" (orch is now in {state})" if state else ""
+    return Decision(False, f"Blocked by orch: your turn is over{where}. You can still read files and "
+                           "answer the human's questions, but you cannot run commands or edit files. "
+                           "Ask the human to type `replan` in the orch pane if the plan should change.")
+
+
 def main() -> int:
     role = sys.argv[1] if len(sys.argv) > 1 else ""
     if role not in ("implementer", "reviewer", "brainstorm"):
@@ -259,7 +282,9 @@ def main() -> int:
         return 2
     handoff_dir = Path(os.environ.get("ORCH_HANDOFF_DIR", ".orch/none"))
     protected = [p for p in os.environ.get("ORCH_PROTECTED", "").split(":") if p]
-    d = decide(role, payload, handoff_dir, protected)
+    d = turn_decision(payload.get("tool_name", ""), os.environ.get("ORCH_TURN_FILE"), os.environ.get("ORCH_TURN_ID"))
+    if d.allow:
+        d = decide(role, payload, handoff_dir, protected)
     if not d.allow:
         print(d.reason, file=sys.stderr)
         return 2

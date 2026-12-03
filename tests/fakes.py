@@ -13,11 +13,20 @@ class FakeRunner:
         self.script = script
         self.calls: list[tuple[str, str]] = []
         self.envs: list[dict[str, str]] = []
+        self.interactive: list[bool] = []
+        self.interrupted: list[str] = []
+        self.stop_when = None
+        self.log_path: Path | None = None
 
-    def run(self, role, prompt, cwd, env, timeout_s, log_path, interactive=False) -> AgentResult:
+    def interrupt(self, key: str) -> None:
+        self.interrupted.append(key)
+
+    def run(self, role, prompt, cwd, env, timeout_s, log_path, interactive=False, stop_when=None) -> AgentResult:
         n = sum(1 for r, _ in self.calls if r == role)
         self.calls.append((role, prompt))
         self.envs.append(dict(env))
+        self.interactive.append(interactive)
+        self.stop_when, self.log_path = stop_when, Path(log_path)
         fn = self.script.get((role, n))
         if fn is None:
             raise AssertionError(f"unexpected {role} call #{n}")

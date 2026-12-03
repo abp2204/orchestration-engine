@@ -16,6 +16,9 @@ read-only: you cannot edit code, commit, push, approve, or merge. You may only w
 
 ## Handoff (required)
 
+Write the review as your very last action: writing it tells the orchestrator you are finished.
+The human may type to you in this pane; treat their messages as direction from the task owner.
+
 Write `{handoff_dir}/review.json` matching this JSON schema exactly:
 
 {schema}

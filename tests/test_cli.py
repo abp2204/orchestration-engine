@@ -70,11 +70,65 @@ def test_brainstorm_starts_in_brainstorming(repo, monkeypatch):
     assert started["s"].state == State.BRAINSTORMING
 
 
-def test_approve_sets_flag(repo):
+def test_approve_refused_before_the_task_is_written(repo):
     store = RunStore(run_dir_for(repo, "row-validation"))
-    store.save(RunState(slug="row-validation", task_path="t", title="x", state=State.AWAITING_PLAN_APPROVAL, branch="b"))
+    store.save(RunState(slug="row-validation", task_path="tasks/none.md", title="x", state=State.BRAINSTORMING,
+                        branch="b"))
+    assert main(["approve", "row-validation", "--target", str(repo)]) == 1
+    assert not store.has_request("approve")
+
+
+def test_approve_requests_approval(repo, capsys):
+    store = RunStore(run_dir_for(repo, "row-validation"))
+    store.save(RunState(slug="row-validation", task_path="tasks/row-validation.md", title="x",
+                        state=State.AWAITING_PLAN_APPROVAL, branch="b"))
     assert main(["approve", "row-validation", "--target", str(repo)]) == 0
-    assert store.load().plan_approved is True
+    assert store.has_request("approve") and "orch resume row-validation" in capsys.readouterr().out
+
+
+def test_approve_refused_once_past_planning(repo):
+    store = RunStore(run_dir_for(repo, "row-validation"))
+    store.save(RunState(slug="row-validation", task_path="t", title="x", state=State.REVIEWING, branch="b"))
+    assert main(["approve", "row-validation", "--target", str(repo)]) == 1
+    assert not store.has_request("approve")
+
+
+def test_replan_while_orch_runs_only_requests(repo):
+    import os
+    store = RunStore(run_dir_for(repo, "row-validation"))
+    store.save(RunState(slug="row-validation", task_path="t", title="x", state=State.IMPLEMENTING, branch="b"))
+    store.pid_path.write_text(str(os.getpid()))  # "orch is running"
+    assert main(["replan", "row-validation", "--target", str(repo)]) == 0
+    assert store.has_request("replan") and store.load().state == State.IMPLEMENTING
+
+
+def test_replan_when_orch_stopped_drives_the_run(repo, monkeypatch):
+    store = RunStore(run_dir_for(repo, "row-validation"))
+    store.save(RunState(slug="row-validation", task_path="t", title="x", state=State.NEEDS_HUMAN_ATTENTION,
+                        branch="b", failed_from=State.IMPLEMENTING, reason="timed out"))
+    store.pid_path.write_text("999999999")  # stale pid from a crashed orch
+    driven = []
+    monkeypatch.setattr("orch.cli._build_engine", lambda *a: "engine")
+    monkeypatch.setattr("orch.cli._drive", lambda e: driven.append(e) or 0)
+    assert main(["replan", "row-validation", "--target", str(repo)]) == 0
+    assert driven == ["engine"] and store.has_request("replan")
+
+
+def test_replan_refused_after_merge(repo):
+    store = RunStore(run_dir_for(repo, "row-validation"))
+    store.save(RunState(slug="row-validation", task_path="t", title="x", state=State.COMPLETE, branch="b"))
+    assert main(["replan", "row-validation", "--target", str(repo)]) == 1
+
+
+def test_live_panel_has_tmux_tips_and_orch_keys():
+    from orch.cli import _status_panel, PANEL_WIDTH
+    from rich.console import Console
+    c = Console(width=200, record=True)
+    st = RunState(slug="s", task_path="t", title="x", state=State.IMPLEMENTING, branch="b")
+    c.print(_status_panel(st, RunStore(Path("/nonexistent")), 2, live=True))
+    text = c.export_text()
+    assert "zoom" in text and "detach" in text and "replan" in text and "steer" in text
+    assert max(len(l) for l in text.splitlines()) <= PANEL_WIDTH
 
 
 def test_approve_unknown_run(repo, capsys):
@@ -103,6 +157,13 @@ def test_orch_dir_excluded(repo, monkeypatch):
     excl = (repo / ".git" / "info" / "exclude").read_text()
     assert ".orch/" in excl and "orch-attention/" in excl
     assert subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True).stdout == ""
+    # a reviewer that runs the tests must not leave the tree "dirty" with caches
+    (repo / "__pycache__").mkdir()
+    (repo / "__pycache__" / "app.cpython-312.pyc").write_bytes(b"x")
+    (repo / ".pytest_cache").mkdir()
+    (repo / ".pytest_cache" / "v").write_text("x")
+    assert subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=repo,
+                          capture_output=True, text=True).stdout == ""
 
 
 def test_status_lists_runs(repo, capsys):
@@ -146,6 +207,7 @@ def test_resume_accept_passes_flag(repo, monkeypatch):
     class FakeEngine:
         def __init__(self):
             self.st = store.load()
+            self.store, self.runner = store, None
 
         def reopen(self, budget=None, accept=False):
             seen.update(budget=budget, accept=accept)

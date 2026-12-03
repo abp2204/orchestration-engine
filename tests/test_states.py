@@ -33,7 +33,14 @@ def test_cannot_skip_review():
 
 
 @pytest.mark.parametrize("state", sorted(TERMINAL))
-def test_terminal_states_accept_nothing(state):
+def test_terminal_states_accept_nothing_but_replan(state):
     for e in E:
+        if e is E.REPLAN and state is S.NEEDS_HUMAN_ATTENTION:
+            continue
         with pytest.raises(InvalidTransition):
             next_state(state, e)
+
+
+@pytest.mark.parametrize("state", [s for s in S if s is not S.COMPLETE])
+def test_replan_from_anywhere_but_complete(state):
+    assert next_state(state, E.REPLAN) == S.BRAINSTORMING

@@ -1,6 +1,7 @@
 """The engine: one handler per state. Only the engine moves the state, and only on evidence
 (exit codes, commits, validated handoff files, test results, PR state)."""
 
+import json
 import shutil
 import subprocess
 import time
@@ -63,6 +64,8 @@ class Engine:
         return self.st.budget_override if self.st.budget_override is not None else self.cfg.revision_budget
 
     def step(self) -> RunState:
+        if self._take_replan():
+            return self.st
         if self.st.state in TERMINAL:
             return self.st
         try:
@@ -77,6 +80,7 @@ class Engine:
 
     def run(self) -> RunState:
         self.on_change(self.st)
+        self._take_replan()  # a replan can reopen a stopped (NEEDS_HUMAN_ATTENTION) run
         while self.st.state not in TERMINAL:
             self.step()
         return self.st
@@ -116,10 +120,66 @@ class Engine:
         return {"ORCH_HANDOFF_DIR": str(self.hd), "ORCH_PROTECTED": ":".join(self.cfg.protected_paths),
                 "ORCH_TARGET": str(self.target), "ORCH_TASK_PATH": str(self.target / self.st.task_path)}
 
-    def _agent(self, role, prompt: str, timeout_key: str, interactive: bool = False) -> AgentResult:
-        log = self.store.log_dir / f"{self.st.state.lower()}-r{self.st.revision}-{role}-{int(time.time())}.log"
-        return self.runner.run(role, prompt, self.target, self._env(), self.cfg.timeouts.get(timeout_key),
-                               log, interactive)
+    def _agent(self, role, prompt: str, timeout_key: str, expect: Path, keep_turn: bool = False,
+               stop_when: Callable[[], bool] | None = None) -> AgentResult:
+        """Run one agent turn. The turn lock is held for exactly this call (brainstorm keeps it until
+        the plan is approved): before it, nothing; after it, the agent can no longer change anything,
+        even though its pane stays open for the human."""
+        stamp = int(time.time() * 1000)
+        log = self.store.log_dir / f"{self.st.state.lower()}-r{self.st.revision}-{role}-{stamp}.log"
+        turn = f"{role}-r{self.st.revision}-{stamp}"
+        interactive = role == "brainstorm" or (self.cfg.interactive_agents and getattr(self.runner, "steerable", False))
+        env = {**self._env(), "ORCH_TURN_FILE": str(self.store.turn_path), "ORCH_TURN_ID": turn,
+               "ORCH_EXPECT": str(expect), "ORCH_STARTED": f"{time.time():.3f}", "ORCH_RUN": self.st.slug,
+               "ORCH_LABEL": f"{role} r{self.st.revision}" if role != "brainstorm" else "brainstorm"}
+        replan = lambda: self.store.has_request("replan")  # noqa: E731
+        self.store.set_turn(turn, role, self.st.state)
+        ok = False
+        try:
+            res = self.runner.run(role, prompt, self.target, env, self.cfg.timeouts.get(timeout_key), log,
+                                  interactive, stop_when or replan)
+            ok = True
+        finally:
+            if not (ok and keep_turn):
+                self.store.set_turn(None, None, self.st.state)
+        if res.stopped and self.store.has_request("replan"):
+            self.runner.interrupt(f"{self.st.slug}:{role}")
+        self._log_steering(role, log)
+        return res
+
+    def _log_steering(self, role: str, log: Path) -> None:
+        steer = Path(str(log) + ".steer")
+        if not steer.exists():
+            return
+        for line in steer.read_text().splitlines():
+            try:
+                prompt = json.loads(line)["prompt"]
+            except (ValueError, KeyError):
+                continue
+            short = " ".join(prompt.split())
+            self.store.append(EventRecord(at=datetime.now(timezone.utc), from_state=self.st.state,
+                                          event=Event.HUMAN_STEERED, to_state=self.st.state,
+                                          revision=self.st.revision, actor="human",
+                                          note=f"{role}: {short[:160]}"))
+
+    def _take_replan(self) -> bool:
+        """Apply a pending replan request: back to brainstorming with a fresh budget. The branch and
+        PR are kept; the next implementer round updates the existing work to the new plan."""
+        if self.st.state == State.COMPLETE or not self.store.take_request("replan"):
+            return False
+        self.store.take_request("approve")  # an old approval must never approve the new plan
+        self.store.set_turn(None, None, self.st.state)
+        archive = self.hd / f"plan-{self.st.replans}"
+        for p in [*self.hd.glob("review-r*"), *self.hd.glob("tests-r*")]:
+            archive.mkdir(exist_ok=True)
+            p.replace(archive / p.name)
+        self.st.replans += 1
+        self.st.revision, self.st.plan_approved = 0, False
+        self.st.reason = self.st.failed_from = self.st.last_test_failure = self.st.last_reviewed = None
+        self.st.budget_override = None
+        self._accept_manual = False
+        self._apply(Event.REPLAN, "human", "plan reopened")
+        return True
 
     def _apply(self, event: Event, actor: Actor, note: str) -> None:
         to = next_state(self.st.state, event)
@@ -217,14 +277,29 @@ class Engine:
     # ---- handlers -----------------------------------------------------------------------
 
     def _brainstorm(self) -> Outcome:
-        self._agent("brainstorm", brainstorm_prompt(Path(self.st.task_path)), "brainstorm", interactive=True)
-        if not (self.target / self.st.task_path).exists():
+        note = ""
+        if self.st.replans:
+            pr = f", PR #{self.st.pr_number}" if self.st.pr_number else ""
+            note = f"The work so far is on branch `{self.st.branch}`{pr}; `{self.st.task_path}` is the current plan."
+        task = self.target / self.st.task_path
+        res = self._agent("brainstorm", brainstorm_prompt(Path(self.st.task_path), note), "brainstorm",
+                          expect=task, keep_turn=True,
+                          stop_when=lambda: self.store.has_request("replan") or (
+                              self.store.has_request("approve") and task.exists()))
+        if res.stopped and self.store.has_request("replan"):
+            return None
+        if not task.exists():
+            self.store.set_turn(None, None, self.st.state)
             return self._failing("brainstorm did not write the task file")
         return Event.PLAN_WRITTEN, "human", ""
 
     def _await_plan(self) -> Outcome:
-        self.st = self.store.load()
-        if self.st.plan_approved:
+        # Until approval the brainstorm pane keeps its turn, so you can keep refining the plan there.
+        if self.store.take_request("approve") or self.st.plan_approved:
+            self.st.plan_approved = True
+            self.store.set_turn(None, None, self.st.state)  # the plan is frozen from here
+            self.st.title = next((l[2:].strip() for l in self._prd().splitlines() if l.startswith("# ")),
+                                 self.st.title)
             return Event.PLAN_APPROVED, "human", ""
         self.sleep(2)
         return None
@@ -259,13 +334,20 @@ class Engine:
         head = self.git.head()
         (self.hd / "implementation.md").unlink(missing_ok=True)
         res = self._agent("implementer", implementer_prompt(self._prd(), self.hd, None,
-                                                            protected=self.cfg.protected_paths), "implement")
+                                                            protected=self.cfg.protected_paths,
+                                                            replanned=self.st.replans > 0),
+                          "implement", expect=self.hd / "implementation.md")
+        if res.stopped:
+            return None
         if err := self._check_agent(res, head, "implement"):
             return self._failing(err)
         return Event.IMPLEMENTED, "implementer", ""
 
     def _open_pr(self) -> Outcome:
         self.git.push(self.st.branch)
+        if self.st.pr_number:  # after a replan: same branch, same PR
+            self._refresh_pr_body()
+            return Event.PR_OPENED, "orchestrator", f"PR #{self.st.pr_number} updated"
         self.st.pr_number = self.gh.create_draft_pr(self.st.branch, self.cfg.base_branch, self.st.title,
                                                     self._body_file())
         return Event.PR_OPENED, "orchestrator", f"PR #{self.st.pr_number}"
@@ -297,7 +379,9 @@ class Engine:
         for attempt in range(2):
             path.unlink(missing_ok=True)
             head = self.git.head()
-            res = self._agent("reviewer", prompt, "review")
+            res = self._agent("reviewer", prompt, "review", expect=path)
+            if res.stopped:
+                return None
             if err := self._dirty("reviewer"):
                 return self._failing(err)
             if self.git.head() != head:
@@ -338,7 +422,9 @@ class Engine:
         (self.hd / "implementation.md").unlink(missing_ok=True)
         res = self._agent("implementer", implementer_prompt(
             self._prd(), self.hd, findings, test_failure=self.st.last_test_failure,
-            protected=self.cfg.protected_paths), "implement")
+            protected=self.cfg.protected_paths), "implement", expect=self.hd / "implementation.md")
+        if res.stopped:
+            return None
         if err := self._check_agent(res, head, "implement"):
             return self._failing(err)
         self.git.push(self.st.branch)
