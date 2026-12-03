@@ -55,4 +55,4 @@ def reviewer_prompt(prd: str, pr_number: int, handoff_dir: Path, revision: int,
 
 
 def brainstorm_prompt(task_path: Path) -> str:
-    return _template("brainstorm").format(task_path=task_path)
+    return _template("brainstorm").format(task_path=task_path, slug=Path(task_path).stem.lower())

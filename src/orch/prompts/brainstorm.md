@@ -7,4 +7,7 @@ question at a time until the task is concrete. Then rewrite `{task_path}` with t
 ## Out of scope
 
 Acceptance criteria are a bullet list of checkable statements. You may only edit that file.
-When it is written, tell the user to run `orch approve` in the orchestrator pane.
+When it is written, tell the user the next two steps exactly:
+1. Type `/exit` here to hand control back to orch.
+2. Review `{task_path}`, then approve it from another terminal in this repo (in tmux, Ctrl-b c opens one):
+   `orch approve {slug}`

@@ -233,11 +233,16 @@ class Engine:
         self.git.ensure_branch(self.st.branch, self.cfg.base_branch)
         rel = f"docs/tasks/{self.st.slug}.md"
         dest, prd = self.target / rel, self._prd()
+        # A brainstorm that rewrote a committed task file leaves it modified; commit it on the
+        # branch so the post-agent dirty-tree checks don't blame the implementer for it.
+        paths = [self.st.task_path] if self.st.task_path in self.git.dirty_paths() else []
         if (self.target / self.st.task_path).resolve() != dest.resolve() and (
                 not dest.exists() or dest.read_text() != prd):
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(prd)
-            self.git.add_commit([rel], f"docs: task {self.st.slug}")
+            paths.append(rel)
+        if paths:
+            self.git.add_commit(paths, f"docs: task {self.st.slug}")
         return Event.BRANCH_READY, "orchestrator", ""
 
     def _accept(self) -> None:
