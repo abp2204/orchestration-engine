@@ -15,6 +15,7 @@ class State(StrEnum):
     AWAITING_MERGE_APPROVAL = "AWAITING_MERGE_APPROVAL"
     COMPLETE = "COMPLETE"
     NEEDS_HUMAN_ATTENTION = "NEEDS_HUMAN_ATTENTION"
+    CANCELLED = "CANCELLED"
 
 
 class Event(StrEnum):
@@ -32,6 +33,7 @@ class Event(StrEnum):
     FAILED = "FAILED"
     HUMAN_RESUMED = "HUMAN_RESUMED"
     REPLAN = "REPLAN"  # human: back to brainstorming, from any state but COMPLETE
+    CANCEL = "CANCEL"  # human: stop this run for good (orch cancel)
     HUMAN_STEERED = "HUMAN_STEERED"  # log-only: the human typed into an agent's pane
 
 
@@ -39,7 +41,8 @@ class InvalidTransition(Exception):
     pass
 
 
-TERMINAL: frozenset[State] = frozenset({State.COMPLETE, State.NEEDS_HUMAN_ATTENTION})
+TERMINAL: frozenset[State] = frozenset({State.COMPLETE, State.NEEDS_HUMAN_ATTENTION, State.CANCELLED})
+FINISHED: frozenset[State] = frozenset({State.COMPLETE, State.CANCELLED})  # a new run of the task may start
 
 TRANSITIONS: dict[tuple[State, Event], State] = {
     (State.BRAINSTORMING, Event.PLAN_WRITTEN): State.AWAITING_PLAN_APPROVAL,
@@ -57,8 +60,10 @@ TRANSITIONS: dict[tuple[State, Event], State] = {
 
 
 def next_state(state: State, event: Event) -> State:
-    if event is Event.REPLAN and state is not State.COMPLETE:
+    if event is Event.REPLAN and state not in FINISHED:
         return State.BRAINSTORMING
+    if event is Event.CANCEL and state not in FINISHED:
+        return State.CANCELLED
     if state in TERMINAL:
         raise InvalidTransition(f"{state} is terminal")
     if event is Event.FAILED:

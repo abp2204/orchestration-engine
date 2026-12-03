@@ -598,3 +598,62 @@ def test_approve_during_brainstorm_stops_waiting_only_once_a_task_exists(env):
     box["r"] = runner
     assert eng.step().state == S.AWAITING_PLAN_APPROVAL
     assert eng.step().state == S.BRANCH_CREATED and eng.st.title == "New title"
+
+
+# ---- cancel, leftovers, fresh base -----------------------------------------------------------
+
+def test_cancel_mid_agent_interrupts_and_stops_for_good(env):
+    repo, store = env
+    box = {}
+
+    def impl(cwd):
+        store.request("cancel")
+        assert box["r"].stop_when()
+        return AgentResult(None, False, Path("l"), stopped=True)
+
+    eng, runner, _ = make_engine(repo, store, {("implementer", 0): impl})
+    box["r"] = runner
+    final = eng.run()
+    assert final.state == S.CANCELLED and runner.interrupted == ["t:implementer"]
+    assert events(store)[-1] == E.CANCEL and _turn(store) is None and not store.has_request("cancel")
+    store.request("replan")
+    assert eng.step().state == S.CANCELLED  # a cancelled run stays cancelled
+
+
+def test_cancel_a_stopped_run_directly(env):
+    repo, store = env
+    eng, _, _ = make_engine(repo, store, {("implementer", 0): lambda cwd: AgentResult(None, True, Path("l"))})
+    assert eng.run().state == S.NEEDS_HUMAN_ATTENTION
+    assert eng.cancel().state == S.CANCELLED
+    assert store.load().state == S.CANCELLED
+
+
+def test_implementer_told_about_leftover_changes(env):
+    repo, store = env
+    (repo / "app.py").write_text("x = 42  # from an interrupted round\n")
+    eng, runner, _ = make_engine(repo, store, {("implementer", 0): implement(), ("reviewer", 0): review("pass")})
+    eng.run()
+    assert "Uncommitted changes from an interrupted round" in runner.calls[0][1] and "`app.py`" in runner.calls[0][1]
+
+
+def test_new_branch_starts_from_whats_merged_on_github(env, tmp_path):
+    repo, store = env
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "origin.git"), str(other)], check=True)
+    (other / "merged.py").write_text("y = 1\n")
+    sh(other, "add", "-A")
+    sh(other, "commit", "-qm", "merged earlier on github")
+    sh(other, "push", "-q", "origin", "main")
+    eng, _, _ = make_engine(repo, store, {})
+    eng.step()  # approve
+    eng.step()  # branch
+    assert eng.st.state == S.IMPLEMENTING and (repo / "merged.py").exists()
+
+
+def test_doc_slug_shared_by_reruns(env):
+    repo, store = env
+    store.save(store.load().model_copy(update={"slug": "t-2", "doc_slug": "row-validation"}))
+    eng, _, _ = make_engine(repo, store, {})
+    eng.step()
+    eng.step()
+    assert (repo / "docs" / "tasks" / "row-validation.md").exists()
