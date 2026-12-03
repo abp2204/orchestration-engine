@@ -1,0 +1,25 @@
+[project]
+name = "orch"
+version = "0.1.0"
+description = "Drive Claude Code agents through one approved task to one documented PR"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2",
+    "rich>=15.0.0",
+]
+
+[project.scripts]
+orch = "orch.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.11.32,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["tests"]
+testpaths = ["tests"]
