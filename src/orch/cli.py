@@ -4,6 +4,7 @@ import argparse
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 from rich.console import Console, Group
@@ -16,8 +17,8 @@ from orch.config import OrchConfig, load_config
 from orch.engine import Engine
 from orch.gitops import CmdError, Git, GitHub
 from orch.runners import SubprocessRunner, TmuxRunner
-from orch.states import State
-from orch.store import RunState, RunStore, run_dir_for
+from orch.states import FINISHED, State
+from orch.store import RunState, RunStore, all_runs, next_run_id, run_dir_for, slugify
 
 console = Console()
 err = Console(stderr=True)
@@ -26,7 +27,8 @@ EXCLUDES = (".orch/", "orch-attention/",
             # otherwise trip the "agent left uncommitted changes" check
             "__pycache__/", "*.py[cod]", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/")
 STYLE = {State.COMPLETE: "green", State.NEEDS_HUMAN_ATTENTION: "bold red",
-         State.AWAITING_PLAN_APPROVAL: "bold blue", State.AWAITING_MERGE_APPROVAL: "bold blue"}
+         State.AWAITING_PLAN_APPROVAL: "bold blue", State.AWAITING_MERGE_APPROVAL: "bold blue",
+         State.CANCELLED: "dim"}
 
 
 def _fail(msg: str) -> int:
@@ -61,7 +63,8 @@ TMUX_TIPS = """[bold]tmux[/] (press Ctrl-b, let go, then the key)
   %  "  split side/below    c  new window          n  next window
   d     detach (back in: tmux attach)              x  close a pane"""
 
-ORCH_KEYS = "[bold]Type here[/] + Enter:  [bold]y[/] approve the plan · [bold]replan[/] back to brainstorm"
+ORCH_KEYS = ("[bold]Type here[/] + Enter:  [bold]y[/] approve the plan · [bold]replan[/] back to brainstorm"
+             " · [bold]cancel[/] stop for good · Ctrl-C pause")
 
 WORKING = {State.BRAINSTORMING: "brainstorm", State.IMPLEMENTING: "implementer", State.REPAIRING: "implementer",
            State.REVIEWING: "reviewer"}
@@ -80,7 +83,13 @@ def _hint(st: RunState, live: bool) -> str:
     if st.state == State.AWAITING_MERGE_APPROVAL:
         return "[blue]Ready for your review on GitHub. Merge when satisfied.[/]"
     if st.state == State.NEEDS_HUMAN_ATTENTION:
-        return f"[red]See orch-attention/{st.slug}.md for what to decide.[/]"
+        return (f"[red]See orch-attention/{st.slug}.md for what to decide.[/] Or change the plan: "
+                f"[bold]orch replan {st.slug}[/], or drop it: [bold]orch cancel {st.slug}[/]")
+    if st.state == State.COMPLETE:
+        return (f"[green]Merged.[/] Undo it: [bold]orch revert {st.slug}[/]. "
+                f"Do the task again: [bold]orch run {st.task_path}[/]")
+    if st.state == State.CANCELLED:
+        return f"[dim]Cancelled.[/] Start the task over: [bold]orch rerun {st.slug}[/]"
     return ""
 
 
@@ -130,8 +139,11 @@ def _request(store: RunStore, what: str) -> str:
             return f"[red]Nothing to approve yet:[/] {st.task_path} hasn't been written."
         store.request("approve")
         return f"[green]Approved[/] {st.slug}."
-    if st.state == State.COMPLETE:
-        return f"[red]{st.slug} is merged and complete;[/] start a new run instead."
+    if st.state in FINISHED:
+        return f"[red]{st.slug} is {st.state.lower()};[/] start the task again with: orch run {st.task_path}"
+    if what == "cancel":
+        store.request("cancel")
+        return f"[yellow]Cancelling {st.slug}[/]: orch stops the current step."
     store.request("replan")
     return f"[green]Replan requested.[/] orch stops the current step and reopens brainstorming for {st.slug}."
 
@@ -145,10 +157,11 @@ def _listen(store: RunStore) -> None:
             word = line.strip().lower()
             if word in ("y", "yes", "approve"):
                 console.print(_request(store, "approve"))
-            elif word == "replan":
-                console.print(_request(store, "replan"))
+            elif word in ("replan", "cancel"):
+                console.print(_request(store, word))
             elif word:
-                console.print("Commands here: [bold]y[/] approve the plan · [bold]replan[/] back to brainstorm")
+                console.print("Commands here: [bold]y[/] approve the plan · [bold]replan[/] back to brainstorm · "
+                              "[bold]cancel[/] stop for good")
 
     if sys.stdin and sys.stdin.isatty():
         threading.Thread(target=loop, daemon=True).start()
@@ -161,9 +174,56 @@ def _drive(engine: Engine) -> int:
         _listen(store)
     try:
         final = engine.run()
+    except KeyboardInterrupt:
+        st = store.load()
+        console.print(Panel(
+            f"orch paused. The run stays in [bold]{st.state}[/]. Agents were interrupted and their panes kept.\n\n"
+            f"Continue:       [bold]orch resume {st.slug}[/]\n"
+            f"Change plan:    [bold]orch replan {st.slug}[/]\n"
+            f"Stop for good:  [bold]orch cancel {st.slug}[/]", title="paused", border_style="yellow",
+            width=min(console.width, PANEL_WIDTH)))
+        return 130
     finally:
         store.pid_path.unlink(missing_ok=True)
     return 0 if final.state == State.COMPLETE else 1
+
+
+def _title_of(path: Path) -> str | None:
+    if not path.exists():
+        return None
+    return next((l[2:].strip() for l in path.read_text().splitlines() if l.startswith("# ")), None)
+
+
+def _unique_branch(git: Git, name: str) -> str:
+    n, out = 1, name
+    while git.branch_exists(out):
+        n += 1
+        out = f"{name}-{n}"
+    return out
+
+
+def _pick_branch(git: Git, cfg: OrchConfig, suggested: str) -> str:
+    """Interactive picker: Enter for a new branch, a number for an existing one, or type a name."""
+    if not (sys.stdin and sys.stdin.isatty()):
+        return suggested
+    existing = [b for b in git.branches() if b[0] != cfg.base_branch]
+    table = Table(box=None, show_header=False, padding=(0, 1))
+    table.add_row("[bold]0[/]", f"[green]+ new branch {suggested}[/]", f"from an up-to-date {cfg.base_branch}", "")
+    for i, (name, when, subject) in enumerate(existing[:15], 1):
+        table.add_row(f"[bold]{i}[/]", name, when, subject[:40])
+    console.print(Panel(table, title="Which branch should this run work on?", border_style="blue",
+                        width=min(console.width, 110)))
+    while True:
+        answer = console.input("Branch [Enter = 0, a number, or a new branch name]: ").strip()
+        if answer in ("", "0"):
+            return suggested
+        if answer.isdigit() and 1 <= int(answer) <= min(len(existing), 15):
+            return existing[int(answer) - 1][0]
+        try:
+            git.cmd(["git", "check-ref-format", "--branch", answer], git.repo)
+            return answer
+        except CmdError:
+            console.print(f"[red]{answer!r} isn't a valid branch name.[/]")
 
 
 def cmd_run(args) -> int:
@@ -177,32 +237,38 @@ def cmd_run(args) -> int:
         rel = task.relative_to(target)
     except ValueError:
         return _fail(f"the task file must be inside the repo ({target})")
-    slug = rel.stem.lower()
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug):
-        return _fail(f"task file name {rel.name!r} must be lowercase letters, digits and dashes")
     if not (target / rel).exists() and not args.brainstorm:
         return _fail(f"task file {rel} not found (use --brainstorm to write it with an agent)")
     try:
         if not git.is_clean():
             return _fail("target repo has uncommitted changes; commit or stash them first")
-        if git.current_branch() != cfg.base_branch:
-            return _fail(f"start from {cfg.base_branch} (currently on {git.current_branch()})")
     except CmdError as e:
         return _fail(f"{target} is not a usable git repo: {e}")
-    store = RunStore(run_dir_for(target, slug))
-    if store.exists():
-        return _fail(f"a run for {slug} already exists; use `orch resume {slug}`")
+    title = _title_of(target / rel)
+    task_slug = slugify(title or rel.stem)
+    if not task_slug:
+        return _fail(f"can't make a run name from {title or rel.stem!r}; give the task a `# Title`")
+    for other in all_runs(target):
+        o = other.load()
+        if o.task_path == rel.as_posix() and o.state not in FINISHED:
+            return _fail(f"this task already has an open run, {o.slug} ({o.state}). Continue it with "
+                         f"`orch resume {o.slug}`, or start over with `orch rerun {o.slug}`")
+    slug = next_run_id(target, task_slug)
+    branch = args.branch or _pick_branch(git, cfg, _unique_branch(git, f"feat/{slug}"))
+    if branch == cfg.base_branch:
+        return _fail(f"pick a branch other than {cfg.base_branch}; orch never commits to it")
     tracked = True
     try:
         git.cmd(["git", "ls-files", "--error-unmatch", rel.as_posix()], target)
     except CmdError:
         tracked = False
     _ensure_excluded(target, () if tracked else (rel.as_posix(),))
-    title = slug
-    if (target / rel).exists():
-        title = next((l[2:].strip() for l in (target / rel).read_text().splitlines() if l.startswith("# ")), slug)
     state = State.BRAINSTORMING if args.brainstorm else State.AWAITING_PLAN_APPROVAL
-    store.save(RunState(slug=slug, task_path=rel.as_posix(), title=title, state=state, branch=f"feat/{slug}"))
+    store = RunStore(run_dir_for(target, slug))
+    store.save(RunState(slug=slug, task_path=rel.as_posix(), title=title or task_slug, state=state,
+                        branch=branch, doc_slug=task_slug))
+    console.print(f"[green]Run {slug}[/] on branch [bold]{branch}[/]"
+                  + (" (existing)" if git.branch_exists(branch) else " (new)"))
     if not args.brainstorm:
         console.print(Panel(Markdown((target / rel).read_text()), title=f"PRD · {rel}", border_style="blue"))
         console.print(f"[blue]Approve with:[/] orch approve {slug}")
@@ -210,10 +276,24 @@ def cmd_run(args) -> int:
     return _drive(engine) if isinstance(engine, Engine) else 0
 
 
-def _existing(args) -> tuple[Path, RunStore] | None:
+def _find(args) -> tuple[Path, RunStore] | None:
+    """A run by its name, or by its task file (the newest open run of that task, else the newest)."""
     target = _repo_root(args.target)
     store = RunStore(run_dir_for(target, args.slug))
-    return (target, store) if store.exists() else None
+    if store.exists():
+        return target, store
+    path = Path(args.slug)
+    path = (path if path.is_absolute() else Path.cwd() / path).resolve()
+    try:
+        rel = path.relative_to(target).as_posix()
+    except ValueError:
+        return None
+    runs = [r for r in all_runs(target) if r.load().task_path == rel]
+    runs.sort(key=lambda r: (r.load().state not in FINISHED, r.state_mtime()))
+    return (target, runs[-1]) if runs else None
+
+
+_existing = _find
 
 
 def cmd_approve(args) -> int:
@@ -226,7 +306,7 @@ def cmd_approve(args) -> int:
     if msg.startswith("[red]"):
         return 1
     if not store.orch_alive():
-        console.print(f"orch isn't running for this task; continue with: orch resume {args.slug}")
+        console.print(f"orch isn't running for this task; continue with: orch resume {store.load().slug}")
     return 0
 
 
@@ -245,6 +325,115 @@ def cmd_replan(args) -> int:
     return _drive(_build_engine(target, store, load_config(target), args.no_tmux))
 
 
+def _clean(target: Path, st: RunState, cfg: OrchConfig) -> None:
+    git, gh = Git(target), GitHub(target)
+    if st.pr_number:
+        try:
+            if gh.pr_state(st.pr_number) == "OPEN":
+                gh.close_pr(st.pr_number, delete_branch=True)
+                console.print(f"Closed PR #{st.pr_number} and deleted its remote branch.")
+        except CmdError as e:
+            console.print(f"[yellow]Couldn't close PR #{st.pr_number}:[/] {e}")
+    if git.branch_exists(st.branch):
+        if git.dirty_paths():
+            console.print(f"[yellow]Kept branch {st.branch}:[/] the repo has uncommitted changes.")
+            return
+        if git.current_branch() == st.branch:
+            git.switch(cfg.base_branch)
+        git.delete_branch(st.branch)
+        console.print(f"Deleted local branch {st.branch}; you're on {git.current_branch()}.")
+
+
+def _cancel(target: Path, store: RunStore, cfg: OrchConfig) -> RunState | None:
+    st = store.load()
+    if st.state in FINISHED:
+        return None
+    if store.orch_alive():
+        store.request("cancel")
+        for _ in range(60):  # the running orch interrupts its agent and cancels within a few seconds
+            if store.load().state == State.CANCELLED:
+                break
+            time.sleep(0.5)
+        return store.load()
+    return Engine(target, store, cfg, SubprocessRunner(), Git(target), GitHub(target)).cancel()
+
+
+def cmd_cancel(args) -> int:
+    found = _existing(args)
+    if not found:
+        return _fail(f"no run named {args.slug}")
+    target, store = found
+    _ensure_excluded(target)
+    cfg = load_config(target)
+    st = _cancel(target, store, cfg)
+    if st is None:
+        return _fail(f"{store.load().slug} is already {store.load().state}")
+    console.print(f"[green]Cancelled[/] {st.slug}.")
+    if args.clean:
+        _clean(target, st, cfg)
+    else:
+        console.print(f"Its branch {st.branch}" + (f" and PR #{st.pr_number}" if st.pr_number else "")
+                      + f" are untouched. Remove them with: orch cancel {st.slug} --clean")
+    return 0
+
+
+def cmd_rerun(args) -> int:
+    found = _existing(args)
+    if not found:
+        return _fail(f"no run named {args.slug}")
+    target, store = found
+    st = store.load()
+    if st.state not in FINISHED:
+        _cancel(target, store, load_config(target))
+        console.print(f"Cancelled {st.slug} ({st.state}); starting the task again.")
+    args.task = str(target / st.task_path)
+    args.target = str(target)
+    return cmd_run(args)
+
+
+def cmd_revert(args) -> int:
+    """Undo a merged run: a revert of its merge commit on a new branch, as a PR for you to merge."""
+    found = _existing(args)
+    if not found:
+        return _fail(f"no run named {args.slug}")
+    target, store = found
+    _ensure_excluded(target)
+    st, cfg, git, gh = store.load(), load_config(target), Git(target), GitHub(target)
+    if st.state != State.COMPLETE or not st.pr_number:
+        return _fail(f"{st.slug} isn't merged ({st.state}); only a merged run can be reverted. "
+                     f"To drop an unmerged one: orch cancel {st.slug} --clean")
+    if git.dirty_paths():
+        return _fail("the repo has uncommitted changes; commit or stash them first")
+    try:
+        sha = gh.merge_commit(st.pr_number)
+        if not sha:
+            return _fail(f"GitHub reports no merge commit for PR #{st.pr_number}")
+        if warn := git.update_base(cfg.base_branch):
+            console.print(f"[yellow]{warn}[/]")
+        branch = _unique_branch(git, f"revert/{st.slug}")
+        git.cmd(["git", "switch", "-c", branch, cfg.base_branch], target)
+        parents = git.cmd(["git", "rev-list", "--parents", "-n", "1", sha], target).split()
+        try:
+            git.cmd(["git", "revert", "--no-edit", *(["-m", "1"] if len(parents) > 2 else []), sha], target)
+        except CmdError as e:
+            git.cmd(["git", "revert", "--abort"], target)
+            git.switch(cfg.base_branch)
+            git.delete_branch(branch)
+            return _fail(f"the revert doesn't apply cleanly (later work depends on it): {e.stderr.strip()[:200]}")
+        git.push(branch)
+        body = store.handoff_dir / "revert_body.md"
+        body.write_text(f"Reverts #{st.pr_number} ({st.title}), commit `{sha[:12]}`.\n\n"
+                        f"Created by `orch revert {st.slug}`. Merging this PR undoes that change on "
+                        f"`{cfg.base_branch}`; the original PR stays in history.\n")
+        st.revert_pr = gh.create_pr(branch, cfg.base_branch, f"Revert: {st.title}", body)
+        store.save(st)
+        git.switch(cfg.base_branch)
+    except CmdError as e:
+        return _fail(f"revert failed: {e}")
+    console.print(f"[green]Opened revert PR #{st.revert_pr}[/]: {gh.pr_url(st.revert_pr)}\nMerge it to undo {st.title}.")
+    return 0
+
+
 def cmd_resume(args) -> int:
     found = _existing(args)
     if not found:
@@ -252,13 +441,25 @@ def cmd_resume(args) -> int:
     target, store = found
     _ensure_excluded(target)
     st = store.load()
+    if store.orch_alive():
+        return _fail(f"orch is already running {st.slug} (look for its pane)")
+    if st.state in FINISHED:
+        return _fail(f"{st.slug} is {st.state}; to do the task again: orch rerun {st.slug}")
     resume_state = st.failed_from if st.state == State.NEEDS_HUMAN_ATTENTION else st.state
     if resume_state not in (State.BRAINSTORMING, State.AWAITING_PLAN_APPROVAL, State.BRANCH_CREATED, None):
         git = Git(target)
-        if git.current_branch() != st.branch:
-            return _fail(f"switch to {st.branch} before resuming (currently on {git.current_branch()})")
-        if git.dirty_paths():
+        dirty = git.dirty_paths()
+        agent_step = resume_state in (State.IMPLEMENTING, State.REPAIRING) and not args.accept
+        if dirty and not agent_step:
             return _fail("the repo has uncommitted changes; commit them (then use --accept) or discard them")
+        if git.current_branch() != st.branch:
+            if dirty:
+                return _fail(f"switch to {st.branch} before resuming (currently on {git.current_branch()})")
+            git.switch(st.branch)
+            console.print(f"Switched to {st.branch}.")
+        if dirty:
+            console.print(f"[yellow]Keeping {len(dirty)} uncommitted change(s) from the interrupted round;[/] "
+                          "the implementer is told to keep what fits and commit.")
     engine = _build_engine(target, store, load_config(target), args.no_tmux)
     if engine.st.state == State.NEEDS_HUMAN_ATTENTION:
         engine.reopen(args.budget, accept=args.accept)
@@ -268,25 +469,40 @@ def cmd_resume(args) -> int:
     return _drive(engine)
 
 
+def cmd_doctor(args) -> int:
+    from orch.doctor import run_checks
+    target = _repo_root(args.target)
+    table = Table(box=None, show_header=False, padding=(0, 1))
+    checks = run_checks(target, bool(os.environ.get("TMUX")))
+    for c in checks:
+        mark = "[green]✓[/]" if c.ok else ("[yellow]![/]" if c.ok is None else "[red]✗[/]")
+        table.add_row(mark, c.name, c.detail, f"[dim]{c.fix}[/]" if c.ok is not True and c.fix else "")
+    console.print(Panel(table, title=f"orch doctor · {target}", border_style="cyan"))
+    failed = [c for c in checks if c.ok is False]
+    console.print("[green]Ready to run.[/]" if not failed else f"[red]{len(failed)} problem(s) to fix first.[/]")
+    return 1 if failed else 0
+
+
 def cmd_status(args) -> int:
     target = _repo_root(args.target)
     runs = target / ".orch" / "runs"
     if args.slug:
-        store = RunStore(run_dir_for(target, args.slug))
-        if not store.exists():
+        found = _find(args)
+        if not found:
             return _fail(f"no run named {args.slug}")
+        store = found[1]
         st = store.load()
         budget = st.budget_override if st.budget_override is not None else load_config(target).revision_budget
         console.print(_status_panel(st, store, budget))
         return 0
     table = Table(title="orch runs")
-    for col in ("slug", "state", "revision", "PR", "reason"):
+    for col in ("run", "state", "branch", "revision", "PR", "reason"):
         table.add_column(col)
     for d in sorted(runs.iterdir()) if runs.exists() else []:
         store = RunStore(d)
         if store.exists():
             st = store.load()
-            table.add_row(st.slug, f"[{STYLE.get(st.state, 'yellow')}]{st.state}[/]", str(st.revision),
+            table.add_row(st.slug, f"[{STYLE.get(st.state, 'yellow')}]{st.state}[/]", st.branch, str(st.revision),
                           f"#{st.pr_number}" if st.pr_number else "-", st.reason or "")
     console.print(table)
     return 0
@@ -304,6 +520,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("task")
     p.add_argument("--brainstorm", action="store_true", help="have an agent interview you and write the task")
     p.add_argument("--no-tmux", action="store_true", help="run agents in this terminal instead of tmux panes")
+    p.add_argument("--branch", help="work on this branch (existing or new) instead of picking from a list")
     p.set_defaults(fn=cmd_run)
 
     p = with_target(sub.add_parser("approve", help="approve a run's plan"))
@@ -322,6 +539,25 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("slug")
     p.add_argument("--no-tmux", action="store_true")
     p.set_defaults(fn=cmd_replan)
+
+    p = with_target(sub.add_parser("cancel", help="stop a run for good"))
+    p.add_argument("slug")
+    p.add_argument("--clean", action="store_true", help="also close its PR and delete its branch")
+    p.set_defaults(fn=cmd_cancel)
+
+    p = with_target(sub.add_parser("rerun", help="start a task over as a new run (cancels the old one if open)"))
+    p.add_argument("slug", help="a run name or its task file")
+    p.add_argument("--brainstorm", action="store_true")
+    p.add_argument("--branch")
+    p.add_argument("--no-tmux", action="store_true")
+    p.set_defaults(fn=cmd_rerun)
+
+    p = with_target(sub.add_parser("revert", help="undo a merged run: opens a revert PR for you to merge"))
+    p.add_argument("slug")
+    p.set_defaults(fn=cmd_revert)
+
+    p = with_target(sub.add_parser("doctor", help="check git, GitHub, Claude Code and orch.toml before a run"))
+    p.set_defaults(fn=cmd_doctor)
 
     p = with_target(sub.add_parser("status", help="list runs, or show one"))
     p.add_argument("slug", nargs="?")

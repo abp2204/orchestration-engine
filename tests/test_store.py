@@ -60,3 +60,20 @@ def test_handoff_dir_created(tmp_path):
 
 def test_run_dir_for(tmp_path):
     assert run_dir_for(tmp_path, "x") == tmp_path / ".orch" / "runs" / "x"
+
+
+def test_slugify_titles():
+    from orch.store import slugify
+    assert slugify("Row-level validation (v2)!") == "row-level-validation-v2"
+    assert slugify("  Add   multiplication ") == "add-multiplication"
+    assert slugify("Ünïcode → only") == "n-code-only"
+    assert len(slugify("x" * 200)) == 50
+
+
+def test_next_run_id_versions_finished_tasks(tmp_path):
+    from orch.store import next_run_id
+    assert next_run_id(tmp_path, "mul") == "mul"
+    RunStore(run_dir_for(tmp_path, "mul")).save(_state(slug="mul"))
+    assert next_run_id(tmp_path, "mul") == "mul-2"
+    RunStore(run_dir_for(tmp_path, "mul-2")).save(_state(slug="mul-2"))
+    assert next_run_id(tmp_path, "mul") == "mul-3"

@@ -17,11 +17,21 @@ Needs `git`, `gh` (logged in), `tmux`, and `claude` (Claude Code) on PATH.
 ## Use it in any repo
 
 ```bash
-cd ~/some/project            # any git repo, clean, on its base branch
+cd ~/some/project            # any git repo with a clean working tree
+orch doctor                  # preflight: git, remote, gh login, claude login, orch.toml
 tmux new -s orch             # recommended: every agent gets a live pane you can type into
-orch run tasks/my-task.md    # or: orch run tasks/idea.md --brainstorm
+orch run tasks/my-task.md    # pick a branch (Enter = new one), or: orch run tasks/idea.md --brainstorm
 y                            # typed in the orch pane: approve the plan (or: orch approve my-task)
 ```
+
+The run is named after the task's `# Title` (`# Row-level validation` becomes `row-level-validation`,
+branch `feat/row-level-validation`). Running the same task file again after its run is merged or
+cancelled just works: the new run is `row-level-validation-2` and its branch starts from an
+up-to-date `main` (orch fast-forwards it from GitHub first). Anywhere a command takes a run name
+you can also pass the task file.
+
+`orch run` asks which branch to work on: Enter for a new branch, a number for an existing branch
+(most recent first), or type a new name. `--branch NAME` skips the question.
 
 The run then goes through these steps:
 
@@ -43,7 +53,19 @@ of each change, from the implementer's required `## Reading order`. After a repa
 since the failed review. Read it next to the VS Code GitHub Pull Requests extension and mark each file
 viewed as you go.
 
-Other commands: `orch status [task]`, `orch resume <task>`, `orch replan <task>`.
+| Command | What it does |
+|---|---|
+| `orch status [run]` | All runs, or one run's panel |
+| `orch resume <run>` | Continue a paused or stopped run (switches to its branch for you) |
+| `orch replan <run>` | Back to brainstorming, from any step |
+| `orch cancel <run> [--clean]` | Stop a run for good; `--clean` also closes its PR and deletes its branch |
+| `orch rerun <run>` | Start the task over as a new run (cancels the old one if it's still open) |
+| `orch revert <run>` | Undo a merged run: opens a PR that reverts its merge commit, for you to merge |
+| `orch doctor` | Check everything a run needs before you start |
+
+**Ctrl-C** in the orch pane pauses the run: agents are interrupted (their panes stay), the run
+keeps its state, and orch prints the resume, replan and cancel commands. A paused implementer's
+uncommitted changes are kept, and the next implementer round is told to keep what fits and commit.
 
 ## Watching and steering agents (tmux)
 
@@ -62,6 +84,7 @@ done (pane stays open)`). One pane per role: a new round of the same role restar
   old pane can change the branch behind orch's back.
 - **Approve** by typing `y` in the orch pane. During `--brainstorm`, the brainstorm pane stays open
   and editable until you approve, so you can keep refining the plan.
+- **Cancel** by typing `cancel` in the orch pane, or `orch cancel <task>`.
 - **Replan** by typing `replan` in the orch pane, or `orch replan <task>` from any terminal (it also
   reopens a run that stopped in `NEEDS_HUMAN_ATTENTION`). orch interrupts the working agent, locks
   it, and reopens the brainstorm pane with the current plan. After you approve again, the
@@ -105,7 +128,8 @@ validate = 300
 ```
 
 State, logs and handoffs live in `.orch/` inside the target repo. That folder and
-`orch-attention/` are added to `.git/info/exclude`, so they never land in a PR.
+`orch-attention/` are added to `.git/info/exclude`, so they never land in a PR. So are test caches
+(`__pycache__/`, `.pytest_cache/`, …), so a reviewer that runs the tests doesn't leave the tree dirty.
 
 ## Develop
 

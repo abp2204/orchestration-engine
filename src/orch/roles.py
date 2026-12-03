@@ -47,7 +47,7 @@ def _finding_line(f: Finding) -> str:
 
 def implementer_prompt(prd: str, handoff_dir: Path, findings: list[Finding] | None,
                        test_failure: str | None = None, protected: list[str] | None = None,
-                       replanned: bool = False) -> str:
+                       replanned: bool = False, leftover: list[str] | None = None) -> str:
     repair = ""
     if findings:
         repair = ("\n## Repair round\n\nThe reviewer found these problems. Fix every blocking one:\n\n"
@@ -59,6 +59,11 @@ def implementer_prompt(prd: str, handoff_dir: Path, findings: list[Finding] | No
         repair = ("\n## The plan changed\n\nThis branch already has work toward an earlier version of this task, "
                   "and there may be uncommitted changes from a round that was stopped. Update the work to match "
                   "the task above: keep what still fits, change or remove what doesn't, and commit.\n")
+    if leftover:
+        repair += ("\n## Uncommitted changes from an interrupted round\n\n"
+                   + "\n".join(f"- `{p}`" for p in leftover[:20])
+                   + "\n\nThese were left by a round that was stopped. Keep what fits the task, discard "
+                     "the rest (`git checkout -- <file>`, delete new files), and commit.\n")
     return _template("implementer").format(
         prd=prd, protected=", ".join(protected or ["tests/"]), repair=repair, handoff_dir=handoff_dir)
 
