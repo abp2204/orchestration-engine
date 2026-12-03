@@ -44,6 +44,31 @@ class Git:
         except CmdError:
             return False
 
+    def update_base(self, base: str) -> str | None:
+        """Fast-forward the local base branch to origin's, so new work starts from what's merged on
+        GitHub. Best effort: returns a warning instead of failing (no remote, offline, diverged)."""
+        try:
+            self._git("fetch", "--quiet", "origin", base)
+            if self.current_branch() == base:
+                self._git("merge", "--ff-only", "--quiet", f"origin/{base}")
+            else:
+                self._git("fetch", "--quiet", "origin", f"{base}:{base}")
+            return None
+        except CmdError as e:
+            return f"could not update {base} from origin ({e.stderr.strip()[:120] or e}); using the local {base}"
+
+    def branches(self) -> list[tuple[str, str, str]]:
+        """Local branches, most recent first: (name, when, last commit subject)."""
+        out = self._git("for-each-ref", "--sort=-committerdate", "refs/heads",
+                        "--format=%(refname:short)%09%(committerdate:relative)%09%(subject)")
+        return [tuple((line.split("\t") + ["", ""])[:3]) for line in out.splitlines() if line.strip()]
+
+    def delete_branch(self, name: str) -> None:
+        self._git("branch", "-D", name)
+
+    def switch(self, name: str) -> None:
+        self._git("switch", name)
+
     def ensure_branch(self, name: str, base: str) -> None:
         if self.branch_exists(name):
             self._git("switch", name)
@@ -139,6 +164,20 @@ class GitHub:
         self._gh("api", f"repos/{self.name_with_owner()}/pulls/{pr}/comments",
                  "-f", f"body={body}", "-f", f"commit_id={commit}", "-f", f"path={f.file}",
                  "-F", f"line={f.line}", "-f", "side=RIGHT")
+
+    def close_pr(self, pr: int, delete_branch: bool = False) -> None:
+        self._gh("pr", "close", str(pr), *(["--delete-branch"] if delete_branch else []))
+
+    def merge_commit(self, pr: int) -> str | None:
+        data = json.loads(self._gh("pr", "view", str(pr), "--json", "mergeCommit") or "{}")
+        return (data.get("mergeCommit") or {}).get("oid")
+
+    def create_pr(self, branch: str, base: str, title: str, body_file: Path) -> int:
+        out = self._gh("pr", "create", "--head", branch, "--base", base, "--title", title, "--body-file", str(body_file))
+        m = re.search(r"/pull/(\d+)", out)
+        if not m:
+            raise CmdError(["gh", "pr", "create"], 0, f"could not parse PR number from {out!r}")
+        return int(m.group(1))
 
     def mark_ready(self, pr: int) -> None:
         self._gh("pr", "ready", str(pr))

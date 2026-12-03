@@ -64,7 +64,7 @@ class Engine:
         return self.st.budget_override if self.st.budget_override is not None else self.cfg.revision_budget
 
     def step(self) -> RunState:
-        if self._take_replan():
+        if self._take_cancel() or self._take_replan():
             return self.st
         if self.st.state in TERMINAL:
             return self.st
@@ -80,7 +80,8 @@ class Engine:
 
     def run(self) -> RunState:
         self.on_change(self.st)
-        self._take_replan()  # a replan can reopen a stopped (NEEDS_HUMAN_ATTENTION) run
+        if not self._take_cancel():
+            self._take_replan()  # a replan can reopen a stopped (NEEDS_HUMAN_ATTENTION) run
         while self.st.state not in TERMINAL:
             self.step()
         return self.st
@@ -132,17 +133,17 @@ class Engine:
         env = {**self._env(), "ORCH_TURN_FILE": str(self.store.turn_path), "ORCH_TURN_ID": turn,
                "ORCH_EXPECT": str(expect), "ORCH_STARTED": f"{time.time():.3f}", "ORCH_RUN": self.st.slug,
                "ORCH_LABEL": f"{role} r{self.st.revision}" if role != "brainstorm" else "brainstorm"}
-        replan = lambda: self.store.has_request("replan")  # noqa: E731
+        human = lambda: self.store.has_request("replan") or self.store.has_request("cancel")  # noqa: E731
         self.store.set_turn(turn, role, self.st.state)
         ok = False
         try:
             res = self.runner.run(role, prompt, self.target, env, self.cfg.timeouts.get(timeout_key), log,
-                                  interactive, stop_when or replan)
+                                  interactive, stop_when or human)
             ok = True
         finally:
             if not (ok and keep_turn):
                 self.store.set_turn(None, None, self.st.state)
-        if res.stopped and self.store.has_request("replan"):
+        if res.stopped and human():
             self.runner.interrupt(f"{self.st.slug}:{role}")
         self._log_steering(role, log)
         return res
@@ -162,10 +163,27 @@ class Engine:
                                           revision=self.st.revision, actor="human",
                                           note=f"{role}: {short[:160]}"))
 
+    def cancel(self, note: str = "") -> RunState:
+        """Stop this run for good. The branch and PR are left as they are (orch cancel --clean
+        removes them). A finished run can't be cancelled."""
+        self.store.take_request("cancel")
+        self.store.take_request("replan")
+        self.store.take_request("approve")
+        self.store.set_turn(None, None, self.st.state)
+        self.st.reason = note or "cancelled by you"
+        self._apply(Event.CANCEL, "human", self.st.reason)
+        return self.st
+
+    def _take_cancel(self) -> bool:
+        if self.st.state in (State.COMPLETE, State.CANCELLED) or not self.store.has_request("cancel"):
+            return False
+        self.cancel()
+        return True
+
     def _take_replan(self) -> bool:
         """Apply a pending replan request: back to brainstorming with a fresh budget. The branch and
         PR are kept; the next implementer round updates the existing work to the new plan."""
-        if self.st.state == State.COMPLETE or not self.store.take_request("replan"):
+        if self.st.state in (State.COMPLETE, State.CANCELLED) or not self.store.take_request("replan"):
             return False
         self.store.take_request("approve")  # an old approval must never approve the new plan
         self.store.set_turn(None, None, self.st.state)
@@ -225,7 +243,7 @@ class Engine:
         if self.st.last_reviewed and self.st.last_reviewed[1] != self.git.head():
             rev, head = self.st.last_reviewed
             since = (rev, self.git.changed_paths(head))
-        task_doc = (f"docs/tasks/{self.st.slug}.md", "the approved task (PRD): what this PR must do")
+        task_doc = (f"docs/tasks/{self.st.doc_slug or self.st.slug}.md", "the approved task (PRD): what this PR must do")
         order = [task_doc, *parse_reading_order(impl_md)]
         return render_reviewer_guide(order, self.git.numstat(self.cfg.base_branch), since)
 
@@ -284,9 +302,9 @@ class Engine:
         task = self.target / self.st.task_path
         res = self._agent("brainstorm", brainstorm_prompt(Path(self.st.task_path), note), "brainstorm",
                           expect=task, keep_turn=True,
-                          stop_when=lambda: self.store.has_request("replan") or (
+                          stop_when=lambda: self.store.has_request("replan") or self.store.has_request("cancel") or (
                               self.store.has_request("approve") and task.exists()))
-        if res.stopped and self.store.has_request("replan"):
+        if res.stopped and (self.store.has_request("replan") or self.store.has_request("cancel")):
             return None
         if not task.exists():
             self.store.set_turn(None, None, self.st.state)
@@ -305,8 +323,11 @@ class Engine:
         return None
 
     def _branch(self) -> Outcome:
+        note = ""
+        if not self.git.branch_exists(self.st.branch):
+            note = self.git.update_base(self.cfg.base_branch) or ""  # start from what's merged on GitHub
         self.git.ensure_branch(self.st.branch, self.cfg.base_branch)
-        rel = f"docs/tasks/{self.st.slug}.md"
+        rel = f"docs/tasks/{self.st.doc_slug or self.st.slug}.md"
         dest, prd = self.target / rel, self._prd()
         # A brainstorm that rewrote a committed task file leaves it modified; commit it on the
         # branch so the post-agent dirty-tree checks don't blame the implementer for it.
@@ -318,7 +339,7 @@ class Engine:
             paths.append(rel)
         if paths:
             self.git.add_commit(paths, f"docs: task {self.st.slug}")
-        return Event.BRANCH_READY, "orchestrator", ""
+        return Event.BRANCH_READY, "orchestrator", note
 
     def _accept(self) -> None:
         self._accept_manual = False
@@ -335,7 +356,8 @@ class Engine:
         (self.hd / "implementation.md").unlink(missing_ok=True)
         res = self._agent("implementer", implementer_prompt(self._prd(), self.hd, None,
                                                             protected=self.cfg.protected_paths,
-                                                            replanned=self.st.replans > 0),
+                                                            replanned=self.st.replans > 0,
+                                                            leftover=self.git.dirty_paths()),
                           "implement", expect=self.hd / "implementation.md")
         if res.stopped:
             return None
@@ -422,7 +444,8 @@ class Engine:
         (self.hd / "implementation.md").unlink(missing_ok=True)
         res = self._agent("implementer", implementer_prompt(
             self._prd(), self.hd, findings, test_failure=self.st.last_test_failure,
-            protected=self.cfg.protected_paths), "implement", expect=self.hd / "implementation.md")
+            protected=self.cfg.protected_paths, leftover=self.git.dirty_paths()), "implement",
+            expect=self.hd / "implementation.md")
         if res.stopped:
             return None
         if err := self._check_agent(res, head, "implement"):

@@ -110,3 +110,53 @@ def test_numstat_real_repo(tmp_path):
     (tmp_path / "img.bin").write_bytes(b"\x00\x01\x02")
     git.add_commit(["a.txt", "img.bin"], "change")
     assert git.numstat("main") == {"a.txt": (2, 1), "img.bin": (0, 0)}
+
+
+def _origin_with_new_main_commit(tmp_path):
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "a").write_text("1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "one")
+    _git(repo, "remote", "add", "origin", str(origin))
+    _git(repo, "push", "-q", "-u", "origin", "main")
+    other = tmp_path / "other"  # someone merges a PR on GitHub
+    _git(tmp_path, "clone", "-q", str(origin), str(other))
+    (other / "b").write_text("2\n")
+    _git(other, "add", "-A")
+    _git(other, "commit", "-qm", "merged on github")
+    _git(other, "push", "-q", "origin", "main")
+    return repo
+
+
+@pytest.mark.parametrize("on_main", [True, False])
+def test_update_base_fast_forwards_main(tmp_path, on_main):
+    repo = _origin_with_new_main_commit(tmp_path)
+    if not on_main:
+        _git(repo, "switch", "-q", "-c", "elsewhere")
+    git = Git(repo)
+    assert git.update_base("main") is None
+    log = subprocess.run(["git", "log", "--format=%s", "main"], cwd=repo, capture_output=True, text=True).stdout
+    assert log.splitlines()[0] == "merged on github"
+
+
+def test_update_base_warns_without_remote(tmp_path):
+    _git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "a").write_text("1\n")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-qm", "one")
+    assert "could not update main" in Git(tmp_path).update_base("main")
+
+
+def test_branches_most_recent_first(tmp_path):
+    repo = _origin_with_new_main_commit(tmp_path)
+    _git(repo, "switch", "-q", "-c", "feat/x")
+    (repo / "c").write_text("3\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "work on x")
+    names = [b[0] for b in Git(repo).branches()]
+    assert names[0] == "feat/x" and "main" in names
+    assert Git(repo).branches()[0][2] == "work on x"

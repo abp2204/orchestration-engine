@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -28,6 +29,8 @@ class RunState(BaseModel):
     last_test_failure: str | None = None
     last_reviewed: tuple[int, str] | None = None  # (revision, head) of the last failed review
     replans: int = 0  # how many times the human sent the run back to brainstorming
+    doc_slug: str | None = None  # docs/tasks/<doc_slug>.md; shared by every run of the same task
+    revert_pr: int | None = None  # set by `orch revert`
 
 
 class EventRecord(BaseModel):
@@ -38,6 +41,12 @@ class EventRecord(BaseModel):
     revision: int
     actor: Actor
     note: str = ""
+
+
+def slugify(text: str) -> str:
+    """'# Row-level validation (v2)!' -> 'row-level-validation-v2'. Safe for branch and folder names."""
+    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return s[:50].rstrip("-")
 
 
 def run_dir_for(target: Path, slug: str) -> Path:
@@ -55,6 +64,9 @@ class RunStore:
     @property
     def _events_path(self) -> Path:
         return self.run_dir / "events.jsonl"
+
+    def state_mtime(self) -> float:
+        return self._state_path.stat().st_mtime
 
     def exists(self) -> bool:
         return self._state_path.exists()
@@ -137,3 +149,17 @@ class RunStore:
             return False
         except PermissionError:
             return True
+
+
+def all_runs(target: Path) -> list[RunStore]:
+    runs = Path(target) / ".orch" / "runs"
+    return [RunStore(d) for d in sorted(runs.iterdir()) if (d / "state.json").exists()] if runs.exists() else []
+
+
+def next_run_id(target: Path, base: str) -> str:
+    """`base` if free, else base-2, base-3, ...: rerunning a finished task never needs a rename."""
+    n, rid = 1, base
+    while run_dir_for(target, rid).exists():
+        n += 1
+        rid = f"{base}-{n}"
+    return rid
