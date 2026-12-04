@@ -25,9 +25,27 @@ class AgentResult(NamedTuple):
 StopWhen = Callable[[], bool] | None
 
 
+class Session(NamedTuple):
+    """Which Claude Code conversation an agent turn runs in. resume=False starts it under this id;
+    resume=True continues it, so the agent keeps everything from its earlier rounds."""
+    id: str
+    resume: bool = False
+
+
+def session_exists(session_id: str) -> bool:
+    """True if Claude Code has this conversation on disk (~/.claude/projects/<folder>/<id>.jsonl),
+    so `claude --resume` can open it."""
+    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+    try:
+        return any(base.glob(f"*/{session_id}.jsonl"))
+    except OSError:
+        return False
+
+
 class AgentRunner(Protocol):
     def run(self, role: Role, prompt: str, cwd: Path, env: dict[str, str], timeout_s: int | None,
-            log_path: Path, interactive: bool = False, stop_when: StopWhen = None) -> AgentResult: ...
+            log_path: Path, interactive: bool = False, stop_when: StopWhen = None,
+            session: Session | None = None) -> AgentResult: ...
 
     def interrupt(self, key: str) -> None: ...
 
@@ -37,29 +55,43 @@ def kickoff_for(role: Role, prompt_file: Path) -> str:
     with [orch] so the steering log can tell it apart from what the human types."""
     if role == "brainstorm":
         return f"{KICKOFF_PREFIX} Start now: read the task file if it exists, then ask me your first question."
-    return (f"{KICKOFF_PREFIX} Start your {role} task now. Your instructions are in your system prompt "
+    what = {"test_review": "test review", "qa": "QA (test-writing)"}.get(role, role)
+    return (f"{KICKOFF_PREFIX} Start your {what} task now. Your instructions are in your system prompt "
             f"(the same text is in {prompt_file}).")
 
 
-def build_claude_cmd(role: Role, prompt_file: Path, settings_file: Path, interactive: bool) -> list[str]:
+def resume_message(prompt: str) -> str:
+    """A resumed conversation keeps the system prompt it started with (Claude Code records it once),
+    so a new round's instructions arrive as the next user message instead."""
+    return (f"{KICKOFF_PREFIX} New round from orch. Everything you did and learned earlier in this "
+            f"conversation still applies; these are your instructions for this round:\n\n{prompt}")
+
+
+def build_claude_cmd(role: Role, prompt_file: Path, settings_file: Path, interactive: bool,
+                     session: Session | None = None) -> list[str]:
     """Headless runs read the prompt on stdin. Interactive runs get it as an appended system prompt
     plus a first user message; the prompt text is read from its file by the shell (see _shell_line),
-    which keeps the tmux command short."""
+    which keeps the tmux command short. A resumed session gets the prompt (wrapped by
+    resume_message when it is written to the file) as its next user message."""
+    sess = [] if session is None else ["--resume" if session.resume else "--session-id", session.id]
     if interactive:
-        return ["claude", "--settings", str(settings_file), "--permission-mode", "acceptEdits",
-                "--append-system-prompt", PROMPT_PLACEHOLDER, kickoff_for(role, prompt_file)]
+        base = ["claude", "--settings", str(settings_file), "--permission-mode", "acceptEdits", *sess]
+        if session is not None and session.resume:
+            return [*base, PROMPT_PLACEHOLDER]
+        return [*base, "--append-system-prompt", PROMPT_PLACEHOLDER, kickoff_for(role, prompt_file)]
     return ["claude", "-p", "--settings", str(settings_file), "--permission-mode", "bypassPermissions",
-            "--output-format", "stream-json", "--verbose"]
+            *sess, "--output-format", "stream-json", "--verbose"]
 
 
 PROMPT_PLACEHOLDER = "@@ORCH_PROMPT@@"
 
 
-def _prepare(role: Role, prompt: str, log_path: Path, interactive: bool) -> tuple[Path, Path]:
+def _prepare(role: Role, prompt: str, log_path: Path, interactive: bool,
+             session: Session | None = None) -> tuple[Path, Path]:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     prompt_file = log_path.with_suffix(".prompt.md")
     settings_file = log_path.with_suffix(".settings.json")
-    prompt_file.write_text(prompt)
+    prompt_file.write_text(resume_message(prompt) if session is not None and session.resume else prompt)
     settings_file.write_text(json.dumps(settings_for(role, interactive), indent=2))
     for suffix in (".exit", ".done", ".steer"):
         Path(str(log_path) + suffix).unlink(missing_ok=True)
@@ -71,15 +103,15 @@ def signal_env(log_path: Path) -> dict[str, str]:
 
 
 def _shell_line(role: Role, prompt_file: Path, settings_file: Path, cwd: Path, env: dict[str, str],
-                log_path: Path, interactive: bool) -> str:
+                log_path: Path, interactive: bool, session: Session | None = None) -> str:
     env = {**env, **signal_env(log_path), "ORCH_ROLE": role}
     exports = "".join(f"export {k}={shlex.quote(v)}; " for k, v in env.items())
     exit_file = shlex.quote(str(log_path) + ".exit")
     if interactive:
-        cmd = shlex.join(build_claude_cmd(role, prompt_file, settings_file, True))
+        cmd = shlex.join(build_claude_cmd(role, prompt_file, settings_file, True, session))
         cmd = cmd.replace(PROMPT_PLACEHOLDER, f'"$(cat {shlex.quote(str(prompt_file))})"')
         return f"cd {shlex.quote(str(cwd))}; {exports}{cmd}; echo $? > {exit_file}"
-    cmd = shlex.join(build_claude_cmd(role, prompt_file, settings_file, False))
+    cmd = shlex.join(build_claude_cmd(role, prompt_file, settings_file, False, session))
     pretty = shlex.join([sys.executable, "-m", "orch.pretty", "--log", str(log_path)])
     return (f"cd {shlex.quote(str(cwd))}; {exports}{cmd} < {shlex.quote(str(prompt_file))} | {pretty}; "
             f"echo ${{PIPESTATUS[0]}} > {exit_file}")
@@ -100,10 +132,11 @@ class SubprocessRunner:
     def interrupt(self, key: str) -> None:
         pass
 
-    def run(self, role, prompt, cwd, env, timeout_s, log_path, interactive=False, stop_when=None) -> AgentResult:
+    def run(self, role, prompt, cwd, env, timeout_s, log_path, interactive=False, stop_when=None,
+            session=None) -> AgentResult:
         log_path = Path(log_path)
-        prompt_file, settings_file = _prepare(role, prompt, log_path, interactive)
-        line = _shell_line(role, prompt_file, settings_file, Path(cwd), env, log_path, interactive)
+        prompt_file, settings_file = _prepare(role, prompt, log_path, interactive, session)
+        line = _shell_line(role, prompt_file, settings_file, Path(cwd), env, log_path, interactive, session)
         proc = subprocess.Popen(["bash", "-c", line], start_new_session=True)
         try:
             proc.wait(timeout=timeout_s)
@@ -175,11 +208,12 @@ class TmuxRunner:
         self._try("select-layout", "-t", self.target, "main-vertical")
         return pane
 
-    def run(self, role, prompt, cwd, env, timeout_s, log_path, interactive=False, stop_when=None) -> AgentResult:
+    def run(self, role, prompt, cwd, env, timeout_s, log_path, interactive=False, stop_when=None,
+            session=None) -> AgentResult:
         log_path = Path(log_path)
-        prompt_file, settings_file = _prepare(role, prompt, log_path, interactive)
-        line = _shell_line(role, prompt_file, settings_file, Path(cwd), env, log_path, interactive)
-        key = f"{env.get('ORCH_RUN', '')}:{role}"
+        prompt_file, settings_file = _prepare(role, prompt, log_path, interactive, session)
+        line = _shell_line(role, prompt_file, settings_file, Path(cwd), env, log_path, interactive, session)
+        key = f"{env.get('ORCH_RUN', '')}:{env.get('ORCH_PANE') or role}"
         name = env.get("ORCH_LABEL", role)
         self._style()
         pane = self._open(key, Path(cwd), line)

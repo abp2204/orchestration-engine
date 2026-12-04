@@ -36,12 +36,33 @@ you can also pass the task file.
 The run then goes through these steps:
 
 1. It creates the branch `feat/my-task`.
-2. The implementer agent works and commits.
-3. The orchestrator pushes and opens a draft PR.
-4. The reviewer agent reads `gh pr diff`, runs the tests, and writes `review.json`. The orchestrator posts that review on the PR.
-5. If the review fails, the implementer repairs on the same branch, up to the revision budget.
-6. Your test command runs. If the tests fail, the run goes back to repair while budget remains.
-7. The PR is marked ready, and you review and merge it on GitHub.
+2. A QA agent writes tests for every acceptance criterion, before any code exists, and commits
+   them under `protected_paths`. orch runs them (they should fail: nothing is built yet).
+3. The brainstorm agent, which wrote the plan with you, reviews those tests in its own pane and
+   conversation, so it judges them against what you meant, not just what was written. If it
+   rejects them, QA rewrites them with its findings, up to `test_review_budget` (2) times.
+4. The implementer agent makes the approved tests pass and commits. It can't change them.
+5. The orchestrator pushes and opens a draft PR.
+6. The reviewer agent reads `gh pr diff`, runs the tests, and writes `review.json`. The orchestrator posts that review on the PR.
+7. If the review fails, the implementer repairs on the same branch, up to the revision budget.
+8. Your test command runs. If the tests fail, the run goes back to repair while budget remains.
+9. The PR is marked ready, and you review and merge it on GitHub.
+
+You approve twice: the plan, and the merge. Everything between is agents, each in its own pane.
+Set `qa_agent = false` in `orch.toml` to skip steps 2 and 3 (for a repo whose tests you write
+yourself). If the test command collects no tests at all, a run without QA still passes, with a
+"no tests ran" comment on the PR; with QA it stops, because QA's tests should be there.
+
+### Agents keep their context across rounds
+
+Each role has one Claude Code conversation per run, stored in the run's `state.json`. When a role
+works again (QA after its tests were rejected, the implementer repairing, the reviewer re-reviewing,
+brainstorm after a replan or to review tests), orch resumes that conversation (`claude --resume`),
+so the agent remembers what it tried and why. The round's instructions arrive as a new message in
+it, and its pane label says `(resumed)`. The reviewer keeps its own conversation, separate from the
+implementer's, so its review stays independent. Each round's feedback is also written to
+`.orch/runs/<task>/handoffs/feedback/` and put in the prompt, so if Claude Code no longer has the
+conversation, a fresh one starts with everything it needs.
 
 If anything goes wrong (a timeout, a bad handoff, no commits, a protected file touched, the
 budget spent, a `gh` failure), the run stops in `NEEDS_HUMAN_ATTENTION`. It writes
@@ -123,13 +144,20 @@ test_command = ["uv", "run", "pytest", "-q"]
 protected_paths = ["tests/"]          # the implementer may not change these
 review_context = []                   # reference files the reviewer checks the diff against
 revision_budget = 2
+qa_agent = true                       # a QA agent writes the tests first; brainstorm approves them
+test_review_budget = 2                # times QA may rewrite rejected tests before orch asks you
 interactive_agents = true             # in tmux: live sessions you can type into
 
 [timeouts]                            # seconds
 implement = 1200
 review = 600
 validate = 300
+write_tests = 1200
+test_review = 900
 ```
+
+With `qa_agent` on, `protected_paths` is where QA writes its tests: QA may write only there, and
+the implementer may write anywhere but there.
 
 State, logs and handoffs live in `.orch/` inside the target repo. That folder and
 `orch-attention/` are added to `.git/info/exclude`, so they never land in a PR. So are test caches

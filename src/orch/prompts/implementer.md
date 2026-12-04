@@ -9,7 +9,8 @@ workflow step. You write code; you do not decide what happens next.
 
 - Work only on the current branch. Do not push, switch branches, rebase, merge, mark PRs ready,
   or approve anything. The orchestrator pushes and talks to GitHub.
-- Do not edit these protected paths: {protected}. Tests belong to the human. If a test looks
+- Do not edit these protected paths: {protected}. The tests are written separately (by the human
+  or a QA agent), not by you. If a test looks
   wrong, say so in your handoff instead of changing it.
 - Commit your work with clear, conventional messages (`git commit`). Uncommitted work is lost.
 - Read the repo's AGENTS.md / CLAUDE.md if they exist and follow them.

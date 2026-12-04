@@ -55,7 +55,7 @@ def make_engine(repo, store, script, pr_state="MERGED", tests=None, cfg=None):
         return r
 
     runner = FakeRunner(script)
-    eng = Engine(repo, store, cfg or OrchConfig(test_command=["true"]), runner, Git(repo), GitHub(repo, cmd),
+    eng = Engine(repo, store, cfg or OrchConfig(test_command=["true"], qa_agent=False), runner, Git(repo), GitHub(repo, cmd),
                  run_tests=run_tests, sleep=lambda s: None)
     return eng, runner, cmd
 
@@ -165,7 +165,7 @@ def test_failed_tests_at_budget_need_human(env):
     repo, store = env
     eng, _, _ = make_engine(repo, store, {
         ("implementer", 0): implement("x = 1\n"), ("reviewer", 0): review("pass"),
-    }, tests=[(False, "boom")], cfg=OrchConfig(test_command=["true"], revision_budget=0))
+    }, tests=[(False, "boom")], cfg=OrchConfig(test_command=["true"], revision_budget=0, qa_agent=False))
     final = eng.run()
     assert final.state == S.NEEDS_HUMAN_ATTENTION and final.reason == "tests failed, budget spent"
     assert "boom" in (repo / "orch-attention" / "t.md").read_text()
@@ -464,7 +464,7 @@ def test_agents_interactive_only_with_a_steerable_runner(env):
     assert runner.interactive == [True, True]
     store.save(store.load().model_copy(update={"state": S.REVIEWING, "pr_number": 1}))
     eng, runner, _ = make_engine(repo, store, {("reviewer", 0): review("pass")},
-                                 cfg=OrchConfig(test_command=["true"], interactive_agents=False))
+                                 cfg=OrchConfig(test_command=["true"], interactive_agents=False, qa_agent=False))
     runner.steerable = True
     eng.run()
     assert runner.interactive == [False]

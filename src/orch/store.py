@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from orch.states import Event, State
 
-Actor = Literal["orchestrator", "implementer", "reviewer", "human"]
+Actor = Literal["orchestrator", "implementer", "reviewer", "human", "qa", "brainstorm"]
 
 
 class RunState(BaseModel):
@@ -31,6 +31,15 @@ class RunState(BaseModel):
     replans: int = 0  # how many times the human sent the run back to brainstorming
     doc_slug: str | None = None  # docs/tasks/<doc_slug>.md; shared by every run of the same task
     revert_pr: int | None = None  # set by `orch revert`
+    # The QA stage: rounds of test review spent, the brainstormer's last rejection (sent back to QA),
+    # and the commit the approved tests are at (the implementer may change nothing in them after it).
+    test_revision: int = 0
+    test_budget_override: int | None = None
+    test_feedback: str | None = None
+    tests_head: str | None = None
+    # One Claude Code session per agent role, resumed whenever that role works again, so an agent
+    # sent back for rework keeps its own reasoning. The test review runs in the brainstorm session.
+    sessions: dict[str, str] = {}
 
 
 class EventRecord(BaseModel):
