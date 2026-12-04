@@ -78,8 +78,10 @@ class Git:
     def head(self) -> str:
         return self._git("rev-parse", "HEAD").strip()
 
-    def commit_count(self, base: str) -> int:
-        return int(self._git("rev-list", "--count", f"{base}..HEAD").strip() or 0)
+    def commit_count(self, base: str, exclude: tuple[str, ...] = ()) -> int:
+        """Commits on HEAD since `base`; commits that only touch `exclude` paths don't count."""
+        spec = ["--", ".", *(f":(exclude){p}" for p in exclude)] if exclude else []
+        return int(self._git("rev-list", "--count", f"{base}..HEAD", *spec).strip() or 0)
 
     def changed_paths(self, since: str) -> list[str]:
         """Files changed on this branch since `since` (a commit or the base branch). Renames count as
@@ -180,7 +182,11 @@ class GitHub:
         return int(m.group(1))
 
     def mark_ready(self, pr: int) -> None:
-        self._gh("pr", "ready", str(pr))
+        try:
+            self._gh("pr", "ready", str(pr))
+        except CmdError as e:
+            if "already" not in e.stderr.lower():  # a PR opened outside orch may not be a draft
+                raise
 
     def pr_state(self, pr: int) -> Literal["OPEN", "MERGED", "CLOSED"]:
         return json.loads(self._gh("pr", "view", str(pr), "--json", "state"))["state"]

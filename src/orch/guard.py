@@ -26,7 +26,7 @@ WRAPPERS = {"sudo": {"-u", "-g"}, "env": {"-u", "-C", "-S"}, "command": set(), "
 OPERATORS = {";", "&", "&&", "|", "||", "\n", "(", ")", "`", "$", "<", ">", "<<", ">>", ";;", "|&", "&>"}
 PUNCT = ";&|()<>\n`"
 UNPARSABLE_DANGER = re.compile(
-    r"\bgh\s+pr\s+(merge|ready|close)\b|\bgh\s+api\b.*merge|--approve"
+    r"\bgh\s+pr\s+(merge|ready|close|create)\b|\bgh\s+api\b.*merge|--approve"
     r"|\bgit\s+(push|checkout|switch|rebase)\b|\breset\s+--hard\b|--amend"
 )
 GH_GLOBAL_OPTS = {"-R", "--repo"}
@@ -137,6 +137,8 @@ def _check_gh(role: Role, args: list[str]) -> Decision:
         sub = args[1]
         if sub in ("merge", "ready", "close"):
             return _deny(f"agents may not run `gh pr {sub}`")
+        if sub == "create":  # gh pr create can push the branch itself; orch pushes and opens the PR
+            return _deny("agents may not open PRs; orch pushes the branch and opens the PR after review")
         if sub == "review" and ("--approve" in args or "-a" in args):
             return _deny("agents may not approve PRs")
         if role == "reviewer" and (sub in REVIEWER_GH_PR_WRITES or sub == "review"):

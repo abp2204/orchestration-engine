@@ -657,3 +657,92 @@ def test_doc_slug_shared_by_reruns(env):
     eng.step()
     eng.step()
     assert (repo / "docs" / "tasks" / "row-validation.md").exists()
+
+
+# ---- resume after the implementer had already finished ------------------------------------------
+
+def test_other_task_doc_edit_does_not_stop_the_run(env):
+    """The human edits the next task's plan while the implementer works: not the agent's change."""
+    repo, store = env
+    (repo / "tasks" / "next.md").write_text("# Next\n")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "next task")
+
+    def with_human_edit(cwd):
+        implement("x = 1\n")(cwd)
+        (cwd / "tasks" / "next.md").write_text("# Next\n\nmore\n")
+
+    eng, _, _ = make_engine(repo, store, {("implementer", 0): with_human_edit, ("reviewer", 0): review("pass")})
+    final = eng.run()
+    assert final.state == S.COMPLETE
+    note = next(e.note for e in store.events() if e.event == E.IMPLEMENTED)
+    assert "tasks/next.md" in note
+    assert (repo / "tasks" / "next.md").read_text().endswith("more\n")  # left as the human had it
+
+
+def test_project_docs_still_count_as_the_agents(env):
+    repo, store = env
+
+    def leaves_readme(cwd):
+        implement("x = 1\n")(cwd)
+        (cwd / "README.md").write_text("half done\n")
+
+    eng, _, _ = make_engine(repo, store, {("implementer", 0): leaves_readme})
+    assert eng.run().reason == "uncommitted changes left by implementer: README.md"
+
+
+def test_resume_goes_on_to_pr_when_the_implementer_had_finished(env):
+    """The run stopped for a stray uncommitted file after the implementer committed and wrote its
+    handoff. Once the file is dealt with, resume continues to the PR without rerunning the agent."""
+    repo, store = env
+
+    def done_but_dirty(cwd):
+        implement("x = 1\n")(cwd)
+        (cwd / "scratch.txt").write_text("someone's notes\n")
+
+    eng, runner, cmd = make_engine(repo, store, {("implementer", 0): done_but_dirty, ("reviewer", 0): review("pass")})
+    assert eng.run().reason == "uncommitted changes left by implementer: scratch.txt"
+    (repo / "scratch.txt").unlink()
+    eng.reopen()
+    final = eng.run()
+    assert final.state == S.COMPLETE
+    assert [r for r, _ in runner.calls] == ["implementer", "reviewer"]  # no second implementer round
+    implemented = [e for e in store.events() if e.event == E.IMPLEMENTED]
+    assert implemented[-1].note == "implementer's work was already on the branch"
+    assert cmd.called("gh", "pr", "create")
+
+
+def test_resume_reruns_the_implementer_when_its_handoff_is_missing(env):
+    repo, store = env
+    eng, runner, _ = make_engine(repo, store, {
+        ("implementer", 0): implement("x = 1\n", handoff=None),
+        ("implementer", 1): lambda cwd: (cwd / ".orch/runs/t/handoffs/implementation.md").write_text(IMPL) and None,
+        ("reviewer", 0): review("pass")})
+    assert eng.run().reason.startswith("invalid handoff")
+    eng.reopen()
+    final = eng.run()
+    # The retry only wrote the handoff; its commit from the first round still counts.
+    assert final.state == S.COMPLETE, final.reason
+    assert [r for r, _ in runner.calls] == ["implementer", "implementer", "reviewer"]
+
+
+def test_no_commits_ignores_orchs_own_task_doc_commit(env):
+    """Without QA, the branch's only commit is orch's docs/tasks copy: that's not implementer work."""
+    repo, store = env
+
+    def no_commit(cwd):
+        (cwd / ".orch" / "runs" / "t" / "handoffs" / "implementation.md").write_text(IMPL)
+
+    eng, _, _ = make_engine(repo, store, {("implementer", 0): no_commit})
+    assert eng.run().reason == "no commits"
+    assert Git(repo).commit_count("main") == 1  # the docs commit is there
+
+
+def test_existing_pr_for_the_branch_is_adopted(env):
+    repo, store = env
+    eng, _, cmd = make_engine(repo, store, {("implementer", 0): implement(), ("reviewer", 0): review("pass")})
+    cmd.responses[("gh", "pr", "list")] = '[{"number": 7}]'
+    final = eng.run()
+    assert final.state == S.COMPLETE and final.pr_number == 7
+    assert not cmd.called("gh", "pr", "create")
+    assert cmd.called("gh", "pr", "ready", "7")

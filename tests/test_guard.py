@@ -37,6 +37,8 @@ def repo(tmp_path):
     ("reviewer", "gh pr diff 3", True),
     ("implementer", "uv run pytest tests/", True),
     ("implementer", "gh pr close 3", False),
+    ("implementer", "gh pr create --fill", False),
+    ("implementer", "gh pr view 3", True),
     ("implementer", "gh api -X PUT repos/o/r/pulls/3/merge", False),
     ("implementer", "git switch main", False),
     ("implementer", "git checkout -- main.py", False),

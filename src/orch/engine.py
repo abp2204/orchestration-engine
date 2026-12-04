@@ -21,7 +21,7 @@ from orch.pr_body import acceptance_from_prd, render_pr_body, render_reviewer_gu
 from orch.roles import brainstorm_prompt, implementer_prompt, qa_prompt, reviewer_prompt, test_review_prompt
 from orch.runners import AgentResult, AgentRunner, Session, session_exists
 from orch.states import TERMINAL, Event, State, next_state
-from orch.store import Actor, EventRecord, RunState, RunStore
+from orch.store import Actor, EventRecord, RunState, RunStore, all_runs
 
 Outcome = tuple[Event, Actor, str] | None
 RunTests = Callable[[list[str], Path, int | None], tuple[bool, str]]
@@ -47,6 +47,32 @@ def no_tests_collected(output: str) -> bool:
     return bool(_NO_TESTS.search(output))
 
 
+PROJECT_DOCS = {"readme.md", "agents.md", "claude.md", "changelog.md", "contributing.md"}
+
+
+def other_task_docs(target: Path, st: RunState, paths: list[str]) -> list[str]:
+    """Of `paths`, the markdown files that belong to other tasks, not this run: a task file next to
+    this run's task file, another run's task file, or another task's docs/tasks/ copy. People edit
+    the next task's plan while a run works; that edit is not the agent's and must not stop the run.
+    Project docs (README.md, AGENTS.md, ...) still count as in scope."""
+    mine = {st.task_path, f"docs/tasks/{st.doc_slug or st.slug}.md"}
+    task_dir = Path(st.task_path).parent
+    others = set()
+    for store in all_runs(target):
+        try:
+            others.add(store.load().task_path)
+        except Exception:  # a broken state file elsewhere never stops this run
+            continue
+    out = []
+    for path in paths:
+        rel = Path(path)
+        if rel.suffix.lower() != ".md" or path in mine or rel.name.lower() in PROJECT_DOCS:
+            continue
+        if path in others or rel.parent == task_dir or path.startswith("docs/tasks/"):
+            out.append(path)
+    return out
+
+
 class Engine:
     def __init__(self, target: Path, store: RunStore, cfg: OrchConfig, runner: AgentRunner, git: Git, gh: GitHub,
                  run_tests: RunTests = default_run_tests, sleep: Callable[[float], None] = time.sleep,
@@ -58,6 +84,8 @@ class Engine:
         self.has_session = has_session
         self.st = store.load()
         self._accept_manual = False
+        self._resumed = False  # set by reopen(): the step being retried may already be done
+        self._ignored: list[str] = []  # other tasks' files left uncommitted; noted, never blocking
         self._handlers: dict[State, Callable[[], Outcome]] = {
             State.BRAINSTORMING: self._brainstorm,
             State.AWAITING_PLAN_APPROVAL: self._await_plan,
@@ -128,6 +156,7 @@ class Engine:
                           note=f"budget {budget}" if budget is not None else "")
         self.st.state, self.st.reason = back_to, None
         self._accept_manual = accept and back_to in (State.IMPLEMENTING, State.REPAIRING, State.REVIEWING_TESTS)
+        self._resumed = not self._accept_manual
         if budget is not None:
             self.st.budget_override = budget
         self.store.append(rec)
@@ -319,8 +348,16 @@ class Engine:
         except CmdError:
             pass  # a stale PR body is not worth stopping the run for
 
-    def _dirty(self, role: str) -> str | None:
+    def _scoped_dirty(self) -> list[str]:
+        """Uncommitted changes that belong to this run. Other tasks' markdown files are left out
+        (and remembered, so the next event notes them)."""
         dirty = self.git.dirty_paths()
+        ignored = other_task_docs(self.target, self.st, dirty)
+        self._ignored = sorted(set(self._ignored) | set(ignored))
+        return [p for p in dirty if p not in ignored]
+
+    def _dirty(self, role: str) -> str | None:
+        dirty = self._scoped_dirty()
         if dirty:
             more = f" (+{len(dirty) - 5} more)" if len(dirty) > 5 else ""
             return f"uncommitted changes left by {role}: {', '.join(dirty[:5])}{more}"
@@ -338,14 +375,25 @@ class Engine:
                 return f"protected path changed: {path}"
         return None
 
-    def _check_agent(self, res: AgentResult, head_before: str, label: str) -> str | None:
+    def _work_base(self) -> str:
+        """Where the implementer's work on this branch starts: after QA's approved tests, else the
+        base branch."""
+        return self.st.tests_head or self.cfg.base_branch
+
+    def _check_agent(self, res: AgentResult, since: str, label: str) -> str | None:
         if res.timed_out:
             return f"{label} timed out"
         if res.exit_code != 0:
             return f"agent exited {res.exit_code}"
+        return self._check_work(since)
+
+    def _check_work(self, since: str) -> str | None:
+        """The implementer's work is done: committed since `since`, a clean tree (other tasks'
+        files aside), no protected path touched, and a valid handoff."""
         if err := self._dirty("implementer"):
             return err
-        if self.git.commit_count(head_before) == 0:
+        # orch's own commit of the task doc is not the implementer's work
+        if self.git.commit_count(since, exclude=(self.st.task_path, f"docs/tasks/{self.st.doc_slug or self.st.slug}.md")) == 0:
             return "no commits"
         if err := self._protected_change():
             return err
@@ -421,7 +469,7 @@ class Engine:
         prompt = qa_prompt(self._prd(), self.hd, self.cfg.protected_paths, self.cfg.test_command,
                            feedback=self.st.test_feedback, feedback_file=fb if fb.exists() else None,
                            replanned=self.st.replans > 0 and not rework, round_no=round_no,
-                           leftover=self.git.dirty_paths())
+                           leftover=self._scoped_dirty())
         res = self._agent("qa", prompt, "write_tests", expect=self.hd / "tests.md", label=f"qa r{round_no}")
         if res.stopped:
             return None
@@ -504,29 +552,48 @@ class Engine:
             impl.write_text("## Summary\nFixed by hand by the human after the run stopped.\n\n"
                             "## Files changed\nSee the commits on this branch.\n\n## How to verify\nRun the tests.\n")
 
+    def _note(self, note: str = "") -> str:
+        """An event note, plus any other-task files that were left uncommitted (a warning only)."""
+        if not self._ignored:
+            return note
+        warn = f"left alone (other tasks' files, uncommitted): {', '.join(self._ignored[:3])}"
+        self._ignored = []
+        return f"{note}; {warn}" if note else warn
+
     def _implement(self) -> Outcome:
         if self._accept_manual:
             self._accept()
             return Event.IMPLEMENTED, "human", "accepted manual fix"
-        head = self.git.head()
+        resumed, self._resumed = self._resumed, False
+        # After a replan the branch already has the old plan's commits, so this round must add its own.
+        since = self.git.head() if self.st.replans > 0 else self._work_base()
+        if resumed and self._check_work(since) is None:
+            # The run stopped after the implementer had finished (say, for a file it never touched).
+            # Its commits and handoff are intact, so go on to the PR instead of redoing the work.
+            return Event.IMPLEMENTED, "orchestrator", self._note("implementer's work was already on the branch")
+        self._ignored = []
         (self.hd / "implementation.md").unlink(missing_ok=True)
         res = self._agent("implementer", implementer_prompt(self._prd(), self.hd, None,
                                                             protected=self.cfg.protected_paths,
                                                             replanned=self.st.replans > 0,
-                                                            leftover=self.git.dirty_paths(),
+                                                            leftover=self._scoped_dirty(),
                                                             tests_md=self._tests_md()),
                           "implement", expect=self.hd / "implementation.md")
         if res.stopped:
             return None
-        if err := self._check_agent(res, head, "implement"):
+        if err := self._check_agent(res, since, "implement"):
             return self._failing(err)
-        return Event.IMPLEMENTED, "implementer", ""
+        return Event.IMPLEMENTED, "implementer", self._note()
 
     def _open_pr(self) -> Outcome:
         self.git.push(self.st.branch)
         if self.st.pr_number:  # after a replan: same branch, same PR
             self._refresh_pr_body()
             return Event.PR_OPENED, "orchestrator", f"PR #{self.st.pr_number} updated"
+        if existing := self.gh.find_pr(self.st.branch):  # someone already opened one for this branch
+            self.st.pr_number = existing
+            self._refresh_pr_body()
+            return Event.PR_OPENED, "orchestrator", f"PR #{existing} (already open for {self.st.branch})"
         self.st.pr_number = self.gh.create_draft_pr(self.st.branch, self.cfg.base_branch, self.st.title,
                                                     self._body_file())
         return Event.PR_OPENED, "orchestrator", f"PR #{self.st.pr_number}"
@@ -603,7 +670,7 @@ class Engine:
             findings, self.st.last_test_failure))
         res = self._agent("implementer", implementer_prompt(
             self._prd(), self.hd, findings, test_failure=self.st.last_test_failure,
-            protected=self.cfg.protected_paths, leftover=self.git.dirty_paths(),
+            protected=self.cfg.protected_paths, leftover=self._scoped_dirty(),
             tests_md=self._tests_md(), feedback_file=fb), "implement",
             expect=self.hd / "implementation.md")
         if res.stopped:
@@ -612,7 +679,7 @@ class Engine:
             return self._failing(err)
         self.git.push(self.st.branch)
         self.st.revision += 1  # only a completed repair spends a round
-        return Event.REPAIRED, "implementer", ""
+        return Event.REPAIRED, "implementer", self._note()
 
     def _validate(self) -> Outcome:
         try:

@@ -5,7 +5,7 @@ import pytest
 
 from orch.cli import _drive as REAL_DRIVE
 from orch.cli import main
-from orch.config import load_config
+from orch.config import OrchConfig, load_config
 from orch.states import State
 from orch.store import RunState, RunStore, run_dir_for
 
@@ -531,3 +531,71 @@ def test_orch_pane_commands(repo, capsys):
     assert "Type help" in " ".join(capsys.readouterr().out.split())
     _pane_command(store, "replan", lambda: None)
     assert store.has_request("replan")
+
+
+# ---- continuing a stopped run ------------------------------------------------------------------
+
+@pytest.mark.parametrize("failed_from", [State.IMPLEMENTING, State.REVIEWING])
+def test_resume_leaves_other_task_docs_alone(repo, capsys, failed_from):
+    (repo / "tasks" / "rich-ui.md").write_text("# Rich UI\n")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "next task")
+    _stopped_run(repo, failed_from=failed_from)
+    sh(repo, "switch", "-q", "-c", "feat/row-validation")
+    (repo / "tasks" / "rich-ui.md").write_text("# Rich UI\n\nedited\n")
+    assert main(["resume", "row-validation", "--target", str(repo)]) == 0
+    assert "Leaving tasks/rich-ui.md alone" in " ".join(capsys.readouterr().out.split())
+
+
+def test_y_in_the_pane_continues_a_stopped_run(repo, capsys):
+    from orch.cli import _pane_command
+    store = _stopped_run(repo)
+    _pane_command(store, "y\n", lambda: None)
+    assert store.has_request("resume") and not store.has_request("approve")
+    _pane_command(store, "accept\n", lambda: None)
+    assert store.has_request("accept")
+    _pane_command(store, "q\n", lambda: None)
+    assert store.has_request("quit")
+
+
+def test_y_while_working_is_not_a_resume(repo, capsys):
+    from orch.cli import _pane_command
+    store = _stopped_run(repo, state=State.IMPLEMENTING)
+    _pane_command(store, "resume\n", lambda: None)
+    assert not store.has_request("resume")
+    assert "Nothing to resume" in capsys.readouterr().out
+
+
+def test_approve_from_a_shell_points_a_stopped_run_to_resume(repo, capsys):
+    store = _stopped_run(repo)
+    assert main(["approve", "row-validation", "--target", str(repo)]) == 1
+    assert "orch resume row-validation" in capsys.readouterr().err
+    assert not store.has_request("resume")
+
+
+def test_waiting_orch_pane_resumes_on_y(repo):
+    from orch.cli import _wait_for_human
+    from orch.cli import _ensure_excluded
+    store = _stopped_run(repo)
+    _ensure_excluded(repo)
+    sh(repo, "switch", "-q", "-c", "feat/row-validation")
+
+    class Waiting:
+        cfg = OrchConfig()
+
+        def __init__(self):
+            self.store, self.reopened, self.ran = store, [], 0
+
+        def reopen(self, budget=None, accept=False):
+            self.reopened.append(accept)
+
+        def run(self):
+            self.ran += 1
+            return store.load()
+
+    eng = Waiting()
+    store.request("accept")
+    _wait_for_human(eng, poll_s=0)
+    assert eng.reopened == [True] and eng.ran == 1
+    store.request("quit")
+    assert _wait_for_human(eng, poll_s=0) is None

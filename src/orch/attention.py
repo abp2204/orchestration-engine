@@ -19,8 +19,12 @@ def _decisions(run: RunState, budget: int) -> list[str]:
         out.append(f"Give QA one more round with the last rejection: `{resume}`")
     elif reason.startswith("revision budget spent") or "budget spent" in reason:
         out.append(f"Grant one more repair round: `{resume} --budget {budget + 1}`")
-    if reason.startswith(RETRYABLE) or reason.endswith("timed out") or reason.startswith("uncommitted"):
+    if reason.startswith("uncommitted") and run.failed_from == State.IMPLEMENTING:
+        out.append(f"Commit, stash or discard those changes, then continue: `{resume}`. If the implementer's "
+                   "commits and handoff are already in place, orch goes straight on to the PR without rerunning it")
+    elif reason.startswith(RETRYABLE) or reason.endswith("timed out") or reason.startswith("uncommitted"):
         out.append(f"Let the agent retry this step: `{resume}`")
+    if reason.startswith(RETRYABLE) or reason.endswith("timed out") or reason.startswith("uncommitted"):
         if run.failed_from in (State.IMPLEMENTING, State.REPAIRING):
             out.append(f"Or fix it yourself, commit on `{run.branch}` (working tree clean), "
                        f"and accept your fix without rerunning the agent: `{resume} --accept`")
@@ -29,6 +33,8 @@ def _decisions(run: RunState, budget: int) -> list[str]:
                    f"approved: `{resume} --accept`")
     if not out:
         out.append(f"Investigate, then retry: `{resume}`")
+    accept = " (and `accept` for `--accept`)" if any("--accept" in d for d in out) else ""
+    out.append(f"If orch is still open in its tmux pane, type `y` there instead of running `{resume}`{accept}")
     if run.pr_number:
         out.append(f"Abandon: close PR #{run.pr_number} and delete branch `{run.branch}`")
     else:

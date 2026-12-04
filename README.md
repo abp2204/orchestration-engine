@@ -68,6 +68,12 @@ If anything goes wrong (a timeout, a bad handoff, no commits, a protected file t
 budget spent, a `gh` failure), the run stops in `NEEDS_HUMAN_ATTENTION`. It writes
 `orch-attention/<task>.md` with what happened, the evidence, and the commands for each decision,
 such as `orch resume my-task --budget 3`.
+In tmux, orch stays open in its pane after stopping: type `y` there to continue (the same as
+`orch resume`), `accept` to accept a fix you committed yourself, or `q` to quit. On resume, if the
+implementer had already committed its work and written its handoff (it stopped for something
+else, like a stray file), orch goes straight on to the PR instead of running the implementer again.
+Uncommitted edits to other tasks' markdown files (the next task's plan, say) never stop a run;
+orch leaves them alone and notes them in the timeline.
 
 Every PR body opens with a **Reviewer guide**. It lists the files to read in order, with why and the size
 of each change, from the implementer's required `## Reading order`. After a repair, it also shows what changed
