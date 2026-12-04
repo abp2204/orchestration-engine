@@ -15,7 +15,7 @@ from rich.table import Table
 from orch import pretty
 from orch import settings as user_settings
 from orch.config import OrchConfig, load_config
-from orch.engine import Engine
+from orch.engine import Engine, other_task_docs
 from orch.gitops import CmdError, Git, GitHub
 from orch.runners import SubprocessRunner, TmuxRunner
 from orch.states import FINISHED, State
@@ -64,7 +64,7 @@ TMUX_TIPS = """[bold]tmux[/] (press Ctrl-b, let go, then the key)
   %  "  split side/below    c  new window          n  next window
   d     detach (back in: tmux attach)              x  close a pane"""
 
-ORCH_KEYS = ("[bold]Type here[/] + Enter:  [bold]y[/] approve · [bold]replan[/] · [bold]cancel[/] · "
+ORCH_KEYS = ("[bold]Type here[/] + Enter:  [bold]y[/] approve/continue · [bold]replan[/] · [bold]cancel[/] · "
              "[bold]tips[/] show/hide tmux tips · [bold]help[/] · Ctrl-C pause")
 
 # (command, one line) for `orch help` and `help` in the orch pane
@@ -82,11 +82,13 @@ SHELL_COMMANDS = [
     ("orch help", "this list"),
 ]
 PANE_COMMANDS = [
-    ("y", "approve the plan"),
+    ("y", "approve the plan; or, when the run has stopped, continue it (orch resume)"),
+    ("accept", "when stopped: accept your own committed fix (orch resume --accept)"),
     ("replan", "back to brainstorming"),
     ("cancel", "stop this run for good"),
     ("tips", "show/hide the tmux tips (remembered)"),
     ("help", "this list"),
+    ("q", "when stopped: quit orch (resume later with orch resume <run>)"),
     ("Ctrl-C", "pause; resume later with orch resume <run>"),
 ]
 
@@ -123,7 +125,12 @@ def _hint(st: RunState, live: bool) -> str:
     if st.state == State.AWAITING_MERGE_APPROVAL:
         return "[blue]Ready for your review on GitHub. Merge when satisfied.[/]"
     if st.state == State.NEEDS_HUMAN_ATTENTION:
-        return (f"[red]See orch-attention/{st.slug}.md for what to decide.[/] Or change the plan: "
+        if live:
+            return (f"[red]See orch-attention/{st.slug}.md for what to decide.[/] When it's sorted, type "
+                    f"[bold]y[/] here to continue ([bold]accept[/] if you committed a fix yourself). Or "
+                    f"[bold]replan[/], [bold]cancel[/], or [bold]q[/] to quit orch.")
+        return (f"[red]See orch-attention/{st.slug}.md for what to decide.[/] Then continue: "
+                f"[bold]orch resume {st.slug}[/]. Or change the plan: "
                 f"[bold]orch replan {st.slug}[/], or drop it: [bold]orch cancel {st.slug}[/]")
     if st.state == State.COMPLETE:
         return (f"[green]Merged.[/] Undo it: [bold]orch revert {st.slug}[/]. "
@@ -178,6 +185,14 @@ def _build_engine(target: Path, store: RunStore, cfg: OrchConfig, no_tmux: bool)
 def _request(store: RunStore, what: str) -> str:
     """Record a human request for the engine to act on between steps. Returns what to tell the user."""
     st = store.load()
+    if st.state == State.NEEDS_HUMAN_ATTENTION and what in ("approve", "resume", "accept"):
+        store.request("accept" if what == "accept" else "resume")
+        return f"[green]Continuing[/] {st.slug}" + (" with your fix." if what == "accept" else ".")
+    if what in ("resume", "accept", "quit"):
+        if what == "quit" and st.state == State.NEEDS_HUMAN_ATTENTION:
+            store.request("quit")
+            return "Quitting orch."
+        return f"[red]Nothing to {what}:[/] {st.slug} is in {st.state}. Ctrl-C pauses a working run."
     if what == "approve":
         if st.state not in (State.BRAINSTORMING, State.AWAITING_PLAN_APPROVAL):
             return f"[red]Nothing to approve:[/] {st.slug} is in {st.state}."
@@ -200,6 +215,12 @@ def _pane_command(store: RunStore, line: str, redraw) -> None:
     word = line.strip().lower().removeprefix("orch ").strip()
     if word in ("y", "yes", "approve"):
         console.print(_request(store, "approve"))
+    elif word in ("resume", "continue", "c"):
+        console.print(_request(store, "resume"))
+    elif word == "accept":
+        console.print(_request(store, "accept"))
+    elif word in ("q", "quit", "exit"):
+        console.print(_request(store, "quit"))
     elif word in ("replan", "cancel"):
         console.print(_request(store, word))
     elif word in ("tips", "tips on", "tips off"):
@@ -230,10 +251,16 @@ def _listen(store: RunStore, redraw=lambda: None) -> None:
 def _drive(engine: Engine) -> int:
     store = engine.store
     store.pid_path.write_text(str(os.getpid()))
+    for stale in ("resume", "accept", "quit"):  # only meant for an orch that was waiting in its pane
+        store.take_request(stale)
     if isinstance(engine.runner, TmuxRunner):
         _listen(store, lambda: engine.on_change(store.load()))
     try:
         final = engine.run()
+        while isinstance(engine.runner, TmuxRunner) and final.state == State.NEEDS_HUMAN_ATTENTION:
+            final = _wait_for_human(engine)
+            if final is None:
+                break
     except KeyboardInterrupt:
         st = store.load()
         console.print(Panel(
@@ -245,7 +272,59 @@ def _drive(engine: Engine) -> int:
         return 130
     finally:
         store.pid_path.unlink(missing_ok=True)
+    final = store.load()
     return 0 if final.state == State.COMPLETE else 1
+
+
+def _wait_for_human(engine: Engine, poll_s: float = 0.5) -> RunState | None:
+    """The run stopped for the human. Stay open in the orch pane so typing `y` (or `accept`)
+    continues it right there, the same as `orch resume`. replan/cancel work as always; `q` quits.
+    Returns the run's state after the next stretch of work, or None to quit."""
+    store = engine.store
+    while True:
+        if store.has_request("cancel") or store.has_request("replan"):
+            return engine.run()
+        if store.take_request("quit"):
+            return None
+        accept = store.take_request("accept")
+        if accept or store.take_request("resume"):
+            st = store.load()
+            target = store.run_dir.parents[2]
+            if problem := _prepare_resume(target, st, engine.cfg, accept):
+                console.print(f"[red]Can't continue yet:[/] {problem}")
+                time.sleep(poll_s)
+                continue
+            engine.reopen(accept=accept)
+            return engine.run()
+        time.sleep(poll_s)
+
+
+def _prepare_resume(target: Path, st: RunState, cfg: OrchConfig, accept: bool) -> str | None:
+    """Get the repo ready to continue `st`: on its branch, and no stray changes where the next step
+    would trip on them. Other tasks' markdown files (say, the next task's plan you're editing) are
+    left alone. Returns what's in the way, or None."""
+    resume_state = st.failed_from if st.state == State.NEEDS_HUMAN_ATTENTION else st.state
+    if resume_state in (State.BRAINSTORMING, State.AWAITING_PLAN_APPROVAL, State.BRANCH_CREATED, None):
+        return None
+    git = Git(target)
+    all_dirty = git.dirty_paths()
+    others = other_task_docs(target, st, all_dirty)
+    dirty = [p for p in all_dirty if p not in others]
+    agent_step = resume_state in (State.IMPLEMENTING, State.REPAIRING, State.WRITING_TESTS) and not accept
+    if dirty and not agent_step:
+        return (f"the repo has uncommitted changes ({', '.join(dirty[:3])}); commit them "
+                "(then continue with accept) or discard them")
+    if git.current_branch() != st.branch:
+        if all_dirty:
+            return f"switch to {st.branch} before resuming (currently on {git.current_branch()})"
+        git.switch(st.branch)
+        console.print(f"Switched to {st.branch}.")
+    if others:
+        console.print(f"[dim]Leaving {', '.join(others[:3])} alone (another task's file).[/]")
+    if dirty:
+        console.print(f"[yellow]Keeping {len(dirty)} uncommitted change(s) from the interrupted round;[/] "
+                      "the implementer is told to keep what fits and commit.")
+    return None
 
 
 def _title_of(path: Path) -> str | None:
@@ -361,6 +440,9 @@ def cmd_approve(args) -> int:
     if not found:
         return _fail(f"no run named {args.slug}")
     _, store = found
+    st = store.load()
+    if st.state == State.NEEDS_HUMAN_ATTENTION and not store.orch_alive():
+        return _fail(f"{st.slug} has stopped; continue it with: orch resume {st.slug}")
     msg = _request(store, "approve")
     console.print(msg)
     if msg.startswith("[red]"):
@@ -505,21 +587,8 @@ def cmd_resume(args) -> int:
         return _fail(f"orch is already running {st.slug} (look for its pane)")
     if st.state in FINISHED:
         return _fail(f"{st.slug} is {st.state}; to do the task again: orch rerun {st.slug}")
-    resume_state = st.failed_from if st.state == State.NEEDS_HUMAN_ATTENTION else st.state
-    if resume_state not in (State.BRAINSTORMING, State.AWAITING_PLAN_APPROVAL, State.BRANCH_CREATED, None):
-        git = Git(target)
-        dirty = git.dirty_paths()
-        agent_step = resume_state in (State.IMPLEMENTING, State.REPAIRING, State.WRITING_TESTS) and not args.accept
-        if dirty and not agent_step:
-            return _fail("the repo has uncommitted changes; commit them (then use --accept) or discard them")
-        if git.current_branch() != st.branch:
-            if dirty:
-                return _fail(f"switch to {st.branch} before resuming (currently on {git.current_branch()})")
-            git.switch(st.branch)
-            console.print(f"Switched to {st.branch}.")
-        if dirty:
-            console.print(f"[yellow]Keeping {len(dirty)} uncommitted change(s) from the interrupted round;[/] "
-                          "the implementer is told to keep what fits and commit.")
+    if problem := _prepare_resume(target, st, load_config(target), args.accept):
+        return _fail(problem)
     engine = _build_engine(target, store, load_config(target), args.no_tmux)
     if engine.st.state == State.NEEDS_HUMAN_ATTENTION:
         engine.reopen(args.budget, accept=args.accept)
