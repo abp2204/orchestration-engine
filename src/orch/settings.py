@@ -4,7 +4,8 @@ import json
 import os
 from pathlib import Path
 
-DEFAULTS = {"tips": True}  # tips: show the tmux cheat sheet in the orch pane
+DEFAULTS = {"tips": True,  # tips: show the tmux cheat sheet in the orch pane
+            "agent_view": "one"}  # one: a single agent pane on the right, Ctrl-b Tab cycles; all: side by side
 
 
 def path() -> Path:

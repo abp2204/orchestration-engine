@@ -599,3 +599,40 @@ def test_waiting_orch_pane_resumes_on_y(repo):
     assert eng.reopened == [True] and eng.ran == 1
     store.request("quit")
     assert _wait_for_human(eng, poll_s=0) is None
+
+
+def test_agents_open_section_in_live_panel():
+    from orch.agentview import Agent
+    from orch.cli import _status_panel, PANEL_WIDTH
+    from rich.console import Console
+    c = Console(width=200, record=True)
+    st = RunState(slug="s", task_path="t", title="x", state=State.IMPLEMENTING, branch="b")
+    ags = [Agent("%1", "s:qa", "QA r0 - done (pane stays open)", False),
+           Agent("%2", "s:implementer", "implementer r0 - working", True)]
+    c.print(_status_panel(st, RunStore(Path("/nonexistent")), 2, live=True, agents=ags))
+    text = c.export_text()
+    assert "Agents open" in text and "▶ 2" in text and "(showing)" in text and "Ctrl-b Tab" in text and "(3)" not in text
+    assert "next agent" in text  # on the tmux tip sheet
+    assert max(len(l) for l in text.splitlines()) <= PANEL_WIDTH
+
+
+def test_orch_pane_agent_commands(repo, monkeypatch, capsys):
+    from orch import cli
+    calls = []
+
+    class R:
+        main = "%0"
+        def agents(self):
+            from orch.agentview import Agent
+            return [Agent("%1", "k1", "a", True), Agent("%2", "k2", "b", False)]
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(repo / "cfg"))
+    monkeypatch.setattr(cli.agentview, "cycle", lambda main, step, focus=None: calls.append(("cycle", step)))
+    monkeypatch.setattr(cli.agentview, "pick", lambda main, i, focus=None: calls.append(("pick", i)) or True)
+    monkeypatch.setattr(cli.agentview, "show_all", lambda main: calls.append(("all",)))
+    store = RunStore(repo / ".orch" / "runs" / "x")
+    redraws = []
+    for line in ("next", "prev", "2", "view all"):
+        cli._pane_command(store, line + "\n", lambda: redraws.append(1), R())
+    assert calls == [("cycle", 1), ("cycle", -1), ("pick", 1), ("all",)] and len(redraws) == 4
+    assert cli.user_settings.load()["agent_view"] == "all"

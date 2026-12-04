@@ -89,6 +89,7 @@ viewed as you go.
 | `orch rerun <run>` | Start the task over as a new run (cancels the old one if it's still open) |
 | `orch revert <run>` | Undo a merged run: opens a PR that reverts its merge commit, for you to merge |
 | `orch doctor` | Check everything a run needs before you start |
+| `orch agents [next\|prev\|N]` | List the open agents, or show another one on the right (`view one\|all` switches layout) |
 | `orch tips [on\|off]` | Show or hide the tmux tips in the orch pane; remembered across runs (`~/.config/orch/settings.json`) |
 | `orch help` | Every command with one line each (also: type `help` in the orch pane, or run bare `orch`) |
 
@@ -101,6 +102,19 @@ uncommitted changes are kept, and the next implementer round is told to keep wha
 The orch pane on the left shows the state, the recent events, and a tmux cheat sheet. Each agent
 gets its own pane on the right, labelled on its border (`implementer r0 - working`, `reviewer r1 -
 done (pane stays open)`). One pane per role: a new round of the same role restarts that pane.
+
+**One agent at a time.** The orch pane stays on the left and one agent shows on the right; the
+agent that starts working comes to the front. The others keep running in a background tmux window
+called `agents`. The orch pane's **Agents open** list shows every agent and which one is showing
+(`▶`). To switch:
+
+- **Ctrl-b Tab** next agent, **Ctrl-b Shift-Tab** previous (if your cursor is in the agent pane,
+  it follows the new agent; from the orch pane it stays put)
+- type `next`, `prev`, or a number from the list in the orch pane
+- `orch agents [next|prev|N]` from another terminal in the same tmux session
+
+`view all` (in the orch pane) or `orch agents view all` puts every agent side by side again;
+`view one` goes back. The choice is remembered.
 
 - **Steer** an agent by typing into its pane while it works. What you type is logged and shows on
   the PR ("Human steered the implementer: …"), and it resets that step's timeout.

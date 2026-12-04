@@ -12,7 +12,7 @@ from rich.panel import Panel
 from rich.markdown import Markdown
 from rich.table import Table
 
-from orch import pretty
+from orch import agentview, pretty
 from orch import settings as user_settings
 from orch.config import OrchConfig, load_config
 from orch.engine import Engine, other_task_docs
@@ -60,12 +60,13 @@ def _ensure_excluded(target: Path, extra: tuple[str, ...] = ()) -> None:
 PANEL_WIDTH = 76
 
 TMUX_TIPS = """[bold]tmux[/] (press Ctrl-b, let go, then the key)
+  Tab   next agent          ⇧Tab  previous agent
   ←↑→↓  move to a pane      z  zoom pane in/out    [  scroll (q quits)
   %  "  split side/below    c  new window          n  next window
   d     detach (back in: tmux attach)              x  close a pane"""
 
-ORCH_KEYS = ("[bold]Type here[/] + Enter:  [bold]y[/] approve/continue · [bold]replan[/] · [bold]cancel[/] · "
-             "[bold]tips[/] show/hide tmux tips · [bold]help[/] · Ctrl-C pause")
+ORCH_KEYS = ("[bold]Type here[/] + Enter:  [bold]y[/] approve/continue · [bold]next[/] agent · [bold]replan[/] · "
+             "[bold]cancel[/] · [bold]tips[/] show/hide tmux tips · [bold]help[/] · Ctrl-C pause")
 
 # (command, one line) for `orch help` and `help` in the orch pane
 SHELL_COMMANDS = [
@@ -79,6 +80,8 @@ SHELL_COMMANDS = [
     ("orch revert <run>", "undo a merged run with a revert PR"),
     ("orch doctor", "check git, GitHub, Claude Code and orch.toml"),
     ("orch tips [on|off]", "show or hide the tmux tips in the orch pane (remembered)"),
+    ("orch agents [next|prev|N]", "list the open agents, or show another one on the right (inside tmux)"),
+    ("orch agents view one|all", "one agent at a time on the right (default), or all side by side (remembered)"),
     ("orch help", "this list"),
 ]
 PANE_COMMANDS = [
@@ -86,6 +89,9 @@ PANE_COMMANDS = [
     ("accept", "when stopped: accept your own committed fix (orch resume --accept)"),
     ("replan", "back to brainstorming"),
     ("cancel", "stop this run for good"),
+    ("next / prev", "show the next / previous agent on the right (same as Ctrl-b Tab / Ctrl-b Shift-Tab)"),
+    ("1, 2, 3 …", "show that agent from the Agents open list"),
+    ("view all / view one", "all agents side by side, or back to one at a time (remembered)"),
     ("tips", "show/hide the tmux tips (remembered)"),
     ("help", "this list"),
     ("q", "when stopped: quit orch (resume later with orch resume <run>)"),
@@ -140,8 +146,19 @@ def _hint(st: RunState, live: bool) -> str:
     return ""
 
 
+def _agents_table(ags: list) -> Group:
+    """The "Agents open" list in the orch pane: which agents exist and which one is on the right."""
+    t = Table(box=None, show_header=False, padding=(0, 1))
+    for i, a in enumerate(ags, 1):
+        mark = "[bold green]▶[/]" if a.shown else " "
+        label = f"[bold]{a.label[:56]}[/]  [green](showing)[/]" if a.shown else a.label[:56]
+        t.add_row(f"{mark} [bold]{i}[/]", label)
+    tip = "[dim]Ctrl-b Tab, or type next or a number, to switch[/]" if len(ags) > 1 else ""
+    return Group(f"[bold]Agents open[/] [dim]({len(ags) or 'none yet'})[/]", t, tip)
+
+
 def _status_panel(st: RunState, store: RunStore, budget: int, live: bool = False,
-                  test_budget: int | None = None) -> Panel:
+                  test_budget: int | None = None, agents: list | None = None) -> Panel:
     head = Table.grid(padding=(0, 2))
     head.add_row("State", f"[{STYLE.get(st.state, 'bold yellow')}]{st.state}[/]")
     if test_budget is not None:
@@ -157,6 +174,8 @@ def _status_panel(st: RunState, store: RunStore, budget: int, live: bool = False
         what = f"→ {e.to_state}" if e.from_state != e.to_state else e.event.replace("_", " ").lower()
         log.add_row(f"{e.at:%H:%M:%S}", e.actor, what, e.note[:40])
     parts = [head, "", log, "", _hint(st, live)]
+    if agents is not None:
+        parts[1:1] = ["", _agents_table(agents)]
     if live:
         parts += ["", ORCH_KEYS]
         if user_settings.load()["tips"]:
@@ -172,14 +191,50 @@ def _build_engine(target: Path, store: RunStore, cfg: OrchConfig, no_tmux: bool)
 
     live = isinstance(runner, TmuxRunner)
 
+    import threading
+    lock = threading.Lock()  # redrawn from the engine and from the agent watcher in _drive
+
     def show(st: RunState) -> None:
-        if live:
-            console.clear()
-        console.print(_status_panel(st, store, engine.budget, live=live,
-                                    test_budget=engine.test_budget if cfg.qa_agent else None))
+        with lock:
+            ags = _safe_agents(runner) if live else None
+            if live:
+                console.clear()
+            console.print(_status_panel(st, store, engine.budget, live=live,
+                                        test_budget=engine.test_budget if cfg.qa_agent else None, agents=ags))
 
     engine.on_change = show
     return engine
+
+
+def _safe_agents(runner) -> list:
+    try:
+        return runner.agents()
+    except Exception:  # the list is nice to have; never let it break a redraw
+        return []
+
+
+def _switch_agent(runner, word: str) -> str | None:
+    """next / prev / N / view all / view one, typed in the orch pane. Returns a message, if any."""
+    main = runner.main
+    if word in ("view all", "all"):
+        user_settings.set_value("agent_view", "all")
+        agentview.show_all(main)
+        return None
+    if word in ("view one", "one"):
+        user_settings.set_value("agent_view", "one")
+        agentview.one(main)
+        return None
+    ags = runner.agents()
+    if not ags:
+        return "[yellow]No agents open yet.[/]"
+    if word.isdigit():
+        if not agentview.pick(main, int(word) - 1):
+            return f"[yellow]No agent {word}.[/] There are {len(ags)} open."
+        return None
+    if len(ags) == 1 and any(a.shown for a in ags):
+        return "[dim]Only one agent is open.[/]"
+    agentview.cycle(main, -1 if word in ("prev", "p", "previous", "back") else 1)
+    return None
 
 
 def _request(store: RunStore, what: str) -> str:
@@ -210,10 +265,18 @@ def _request(store: RunStore, what: str) -> str:
     return f"[green]Replan requested.[/] orch stops the current step and reopens brainstorming for {st.slug}."
 
 
-def _pane_command(store: RunStore, line: str, redraw) -> None:
+AGENT_WORDS = ("next", "n", "prev", "p", "previous", "back", "view all", "view one", "all", "one")
+
+
+def _pane_command(store: RunStore, line: str, redraw, runner=None) -> None:
     """One line typed into the orch pane while it runs."""
     word = line.strip().lower().removeprefix("orch ").strip()
-    if word in ("y", "yes", "approve"):
+    word = word.removeprefix("agents ").strip() if word.startswith("agents ") else word
+    if runner is not None and (word in AGENT_WORDS or word.isdigit()):
+        if msg := _switch_agent(runner, word):
+            console.print(msg)
+        redraw()
+    elif word in ("y", "yes", "approve"):
         console.print(_request(store, "approve"))
     elif word in ("resume", "continue", "c"):
         console.print(_request(store, "resume"))
@@ -233,19 +296,42 @@ def _pane_command(store: RunStore, line: str, redraw) -> None:
         console.print(f"[yellow]Unknown here: {word!r}.[/] Type [bold]help[/] for the commands.")
 
 
-def _listen(store: RunStore, redraw=lambda: None) -> None:
+def _listen(store: RunStore, redraw=lambda: None, runner=None) -> None:
     """The orch pane takes typed commands while it runs (see PANE_COMMANDS)."""
     import threading
 
     def loop() -> None:
         for line in sys.stdin:
             try:
-                _pane_command(store, line, redraw)
+                _pane_command(store, line, redraw, runner)
             except Exception as e:  # a typo must never take the driver down
                 console.print(f"[red]{e}[/]")
 
     if sys.stdin and sys.stdin.isatty():
         threading.Thread(target=loop, daemon=True).start()
+
+
+def _watch_agents(runner, redraw, poll_s: float = 1.0) -> None:
+    """Redraw the orch pane when the agent list changes: a new agent, a label update, or a switch
+    made with Ctrl-b Tab or from another terminal."""
+    import threading
+
+    def snap():
+        return [(a.pane, a.label, a.shown) for a in _safe_agents(runner)]
+
+    def loop() -> None:
+        seen = snap()
+        while True:
+            time.sleep(poll_s)
+            now = snap()
+            if now != seen:
+                seen = now
+                try:
+                    redraw()
+                except Exception:
+                    pass
+
+    threading.Thread(target=loop, daemon=True).start()
 
 
 def _drive(engine: Engine) -> int:
@@ -254,7 +340,9 @@ def _drive(engine: Engine) -> int:
     for stale in ("resume", "accept", "quit"):  # only meant for an orch that was waiting in its pane
         store.take_request(stale)
     if isinstance(engine.runner, TmuxRunner):
-        _listen(store, lambda: engine.on_change(store.load()))
+        redraw = lambda: engine.on_change(store.load())
+        _listen(store, redraw, engine.runner)
+        _watch_agents(engine.runner, redraw)
     try:
         final = engine.run()
         while isinstance(engine.runner, TmuxRunner) and final.state == State.NEEDS_HUMAN_ATTENTION:
@@ -612,6 +700,42 @@ def cmd_tips(args) -> int:
     return 0
 
 
+def cmd_agents(args) -> int:
+    """List the open agents, or switch which one shows on the right. Also what Ctrl-b Tab runs."""
+    quiet = args.quiet
+    if args.what and args.what[0] == "view":
+        if len(args.what) != 2 or args.what[1] not in ("one", "all"):
+            return 0 if quiet else _fail("use: orch agents view one|all")
+        user_settings.set_value("agent_view", args.what[1])
+    if not (os.environ.get("TMUX") or args.session):
+        if args.what[:1] == ["view"]:
+            console.print(f"Agent view: [bold]{args.what[1]}[/] (applies to the next run)")
+            return 0
+        return 0 if quiet else _fail("run this inside the tmux session where orch is running")
+    main_pane = agentview.find_main(args.session)
+    if not main_pane:
+        if args.what[:1] == ["view"]:
+            console.print(f"Agent view: [bold]{args.what[1]}[/] (applies to the next run)")
+            return 0
+        return 0 if quiet else _fail("no orch pane in this tmux session")
+    what = " ".join(args.what)
+    if what == "view one":
+        agentview.one(main_pane)
+    elif what == "view all":
+        agentview.show_all(main_pane)
+    elif what in ("next", "prev"):
+        agentview.cycle(main_pane, 1 if what == "next" else -1, args.focus)
+    elif what.isdigit():
+        if not agentview.pick(main_pane, int(what) - 1, args.focus):
+            return 0 if quiet else _fail(f"no agent {what}")
+    elif what:
+        return 0 if quiet else _fail(f"unknown: {what!r} (next, prev, a number, or view one|all)")
+    if not quiet:
+        ags = agentview.agents(main_pane)
+        console.print(_agents_table(ags) if ags else "No agents open.")
+    return 0
+
+
 def cmd_doctor(args) -> int:
     from orch.doctor import run_checks
     target = _repo_root(args.target)
@@ -709,6 +833,13 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("tips", help="show or hide the tmux tips in the orch pane (remembered)")
     p.add_argument("state", nargs="?", choices=["on", "off"])
     p.set_defaults(fn=cmd_tips)
+
+    p = sub.add_parser("agents", help="list the open agents, or show another one on the right")
+    p.add_argument("what", nargs="*", help="next, prev, a number, or view one|all")
+    p.add_argument("--session", help=argparse.SUPPRESS)
+    p.add_argument("--focus", help=argparse.SUPPRESS)
+    p.add_argument("--quiet", action="store_true", help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_agents)
 
     p = sub.add_parser("help", help="list every command")
     p.set_defaults(fn=cmd_help)
