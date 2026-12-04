@@ -14,6 +14,7 @@ class FakeRunner:
         self.calls: list[tuple[str, str]] = []
         self.envs: list[dict[str, str]] = []
         self.interactive: list[bool] = []
+        self.sessions: list = []
         self.interrupted: list[str] = []
         self.stop_when = None
         self.log_path: Path | None = None
@@ -21,8 +22,10 @@ class FakeRunner:
     def interrupt(self, key: str) -> None:
         self.interrupted.append(key)
 
-    def run(self, role, prompt, cwd, env, timeout_s, log_path, interactive=False, stop_when=None) -> AgentResult:
+    def run(self, role, prompt, cwd, env, timeout_s, log_path, interactive=False, stop_when=None,
+            session=None) -> AgentResult:
         n = sum(1 for r, _ in self.calls if r == role)
+        self.sessions.append(session)
         self.calls.append((role, prompt))
         self.envs.append(dict(env))
         self.interactive.append(interactive)

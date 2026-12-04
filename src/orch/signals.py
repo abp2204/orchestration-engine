@@ -42,7 +42,7 @@ def on_stop(payload: dict, env: dict[str, str]) -> dict | None:
     if handoff_fresh(env):
         Path(env["ORCH_DONE_FILE"]).write_text(json.dumps({"transcript": payload.get("transcript_path")}))
         return None
-    if env.get("ORCH_ROLE") in ("implementer", "reviewer") and not payload.get("stop_hook_active"):
+    if env.get("ORCH_ROLE") in ("implementer", "reviewer", "qa", "test_review") and not payload.get("stop_hook_active"):
         return {"decision": "block", "reason": (
             f"orch: you have not written {env.get('ORCH_EXPECT')}, so orch is still waiting on you. "
             "If you are finished, write it now (as your last action). If you need the human, "

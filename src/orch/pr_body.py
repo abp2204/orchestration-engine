@@ -39,12 +39,18 @@ def _activity_line(rec: EventRecord, reviews: dict[int, ReviewHandoff]) -> str |
         Event.REVIEW_PASSED: "Independent review passed",
         Event.TESTS_FAILED: "Tests failed",
         Event.TESTS_PASSED: "Tests passed",
+        Event.TESTS_WRITTEN: "Acceptance tests written before the code",
+        Event.TESTS_APPROVED: "Tests approved by the plan's author",
     }
     if rec.event == Event.HUMAN_STEERED:
         role, _, said = rec.note.partition(": ")
         return f"- **Human steered the {role}**: \u201c{said}\u201d · Revision {rec.revision}"
     if rec.event == Event.REPLAN:
         return f"- **Plan changed**: the human sent the run back to brainstorming from {rec.from_state}"
+    if rec.event == Event.TESTS_REJECTED:
+        return f"- **Tests sent back to QA**: {rec.note} · Brainstorm · Test round {rec.revision}"
+    if rec.event == Event.TESTS_PASSED and rec.note == "no tests collected":
+        return f"- **No tests ran** (the test command collected none) · Orchestrator · Revision {rec.revision}"
     if rec.event == Event.REVIEW_FAILED:
         review = reviews.get(rec.revision)
         first = review.blocking[0].summary if review and review.blocking else "review failed"
@@ -53,7 +59,9 @@ def _activity_line(rec: EventRecord, reviews: dict[int, ReviewHandoff]) -> str |
         what = labels[rec.event]
     else:
         return None
-    return f"- **{what}** · {rec.actor.capitalize()} · Revision {rec.revision}"
+    actor = {"qa": "QA"}.get(rec.actor, rec.actor.capitalize())
+    note = f" ({rec.note})" if rec.event == Event.TESTS_WRITTEN and rec.note else ""
+    return f"- **{what}**{note} · {actor} · Revision {rec.revision}"
 
 
 def render_reviewer_guide(order: list[tuple[str, str]], numstat: dict[str, tuple[int, int]],
@@ -86,15 +94,21 @@ def render_reviewer_guide(order: list[tuple[str, str]], numstat: dict[str, tuple
 
 
 def render_pr_body(title: str, implementation_md: str, acceptance: list[str],
-                   events: list[EventRecord], reviews: dict[int, ReviewHandoff], guide: str = "") -> str:
+                   events: list[EventRecord], reviews: dict[int, ReviewHandoff], guide: str = "",
+                   tests_md: str = "") -> str:
     summary = section(implementation_md, "## Summary") or "_No summary yet._"
     criteria = "\n".join(f"- [ ] {a}" for a in acceptance) or "_None listed in the PRD._"
     activity = [line for rec in events if (line := _activity_line(rec, reviews))]
+    coverage = section(tests_md, "## Criteria coverage") if tests_md else ""
+    tests = ["## Acceptance tests",
+             "_Written by a QA agent from the approved task before any code, approved by the plan's author, "
+             "and protected from the implementer._\n\n" + coverage] if coverage else []
     return "\n\n".join([
         *([guide] if guide else []),
         f"_Task: {title}_",
         "## Implementation summary", summary,
         "## Acceptance criteria", criteria,
+        *tests,
         "## Agent activity", "\n".join(activity) or "_No agent activity yet._",
         "---", FOOTER,
     ]) + "\n"

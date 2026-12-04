@@ -2,9 +2,11 @@
 (exit codes, commits, validated handoff files, test results, PR state)."""
 
 import json
+import re
 import shutil
 import subprocess
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -13,10 +15,11 @@ from orch.attention import render_attention
 from orch.config import OrchConfig
 from orch.gitops import CmdError, Git, GitHub
 from orch.guard import is_protected
-from orch.handoffs import HandoffError, ReviewHandoff, load_implementation, load_review, parse_reading_order
+from orch.handoffs import (HandoffError, ReviewHandoff, TestReviewHandoff, load_implementation, load_review,
+                           load_test_review, load_tests_handoff, parse_reading_order, parse_test_files)
 from orch.pr_body import acceptance_from_prd, render_pr_body, render_reviewer_guide
-from orch.roles import brainstorm_prompt, implementer_prompt, reviewer_prompt
-from orch.runners import AgentResult, AgentRunner
+from orch.roles import brainstorm_prompt, implementer_prompt, qa_prompt, reviewer_prompt, test_review_prompt
+from orch.runners import AgentResult, AgentRunner, Session, session_exists
 from orch.states import TERMINAL, Event, State, next_state
 from orch.store import Actor, EventRecord, RunState, RunStore
 
@@ -36,19 +39,31 @@ def _tail(text: str, n: int = 40) -> str:
     return "\n".join(text.strip().splitlines()[-n:])
 
 
+_NO_TESTS = re.compile(r"\bno tests ran\b|\bcollected 0 items\b|\bno tests collected\b", re.IGNORECASE)
+
+
+def no_tests_collected(output: str) -> bool:
+    """pytest's 'no tests ran' (exit code 5): the command worked but found nothing to run."""
+    return bool(_NO_TESTS.search(output))
+
+
 class Engine:
     def __init__(self, target: Path, store: RunStore, cfg: OrchConfig, runner: AgentRunner, git: Git, gh: GitHub,
                  run_tests: RunTests = default_run_tests, sleep: Callable[[float], None] = time.sleep,
-                 on_change: Callable[[RunState], None] = lambda s: None):
+                 on_change: Callable[[RunState], None] = lambda s: None,
+                 has_session: Callable[[str], bool] = session_exists):
         self.target = Path(target)
         self.store, self.cfg, self.runner, self.git, self.gh = store, cfg, runner, git, gh
         self.run_tests, self.sleep, self.on_change = run_tests, sleep, on_change
+        self.has_session = has_session
         self.st = store.load()
         self._accept_manual = False
         self._handlers: dict[State, Callable[[], Outcome]] = {
             State.BRAINSTORMING: self._brainstorm,
             State.AWAITING_PLAN_APPROVAL: self._await_plan,
             State.BRANCH_CREATED: self._branch,
+            State.WRITING_TESTS: self._write_tests,
+            State.REVIEWING_TESTS: self._review_tests,
             State.IMPLEMENTING: self._implement,
             State.DRAFT_PR_CREATED: self._open_pr,
             State.REVIEWING: self._review,
@@ -62,6 +77,11 @@ class Engine:
     @property
     def budget(self) -> int:
         return self.st.budget_override if self.st.budget_override is not None else self.cfg.revision_budget
+
+    @property
+    def test_budget(self) -> int:
+        o = self.st.test_budget_override
+        return o if o is not None else self.cfg.test_review_budget
 
     def step(self) -> RunState:
         if self._take_cancel() or self._take_replan():
@@ -96,11 +116,18 @@ class Engine:
         if self.st.state != State.NEEDS_HUMAN_ATTENTION or self.st.failed_from is None:
             raise ValueError("only a run in NEEDS_HUMAN_ATTENTION can be reopened")
         back_to = State.REPAIRING if (self.st.reason or "").endswith("budget spent") else self.st.failed_from
+        tests_stage = back_to in (State.WRITING_TESTS, State.REVIEWING_TESTS)
+        if tests_stage and accept:
+            back_to = State.REVIEWING_TESTS  # you fixed the tests by hand: they count as approved
+        elif (self.st.reason or "").startswith("test review rounds spent"):
+            back_to = State.WRITING_TESTS  # one more QA round with the last rejection, or as many as --budget
+            self.st.test_budget_override = budget if budget is not None else self.st.test_revision + 1
+            budget = None
         rec = EventRecord(at=datetime.now(timezone.utc), from_state=self.st.state, event=Event.HUMAN_RESUMED,
                           to_state=back_to, revision=self.st.revision, actor="human",
                           note=f"budget {budget}" if budget is not None else "")
         self.st.state, self.st.reason = back_to, None
-        self._accept_manual = accept and back_to in (State.IMPLEMENTING, State.REPAIRING)
+        self._accept_manual = accept and back_to in (State.IMPLEMENTING, State.REPAIRING, State.REVIEWING_TESTS)
         if budget is not None:
             self.st.budget_override = budget
         self.store.append(rec)
@@ -121,30 +148,55 @@ class Engine:
         return {"ORCH_HANDOFF_DIR": str(self.hd), "ORCH_PROTECTED": ":".join(self.cfg.protected_paths),
                 "ORCH_TARGET": str(self.target), "ORCH_TASK_PATH": str(self.target / self.st.task_path)}
 
+    def _session(self, key: str) -> Session:
+        """The Claude Code conversation for this agent role: its earlier one if Claude Code still has
+        it (so a QA agent sent back, or an implementer repairing, keeps its reasoning), else a new one.
+        Each round's feedback is also in the prompt and in handoffs/feedback/, so a new session
+        loses nothing it needs."""
+        sid = self.st.sessions.get(key)
+        if sid and self.has_session(sid):
+            return Session(sid, resume=True)
+        self.st.sessions[key] = sid = str(uuid.uuid4())
+        self.store.save(self.st)
+        return Session(sid, resume=False)
+
+    def _feedback_file(self, name: str, text: str) -> Path:
+        """Write one round's feedback where any agent (or a fresh session) can read it later."""
+        d = self.hd / "feedback"
+        d.mkdir(exist_ok=True)
+        path = d / f"{name}.md"
+        path.write_text(text.strip() + "\n")
+        return path
+
     def _agent(self, role, prompt: str, timeout_key: str, expect: Path, keep_turn: bool = False,
-               stop_when: Callable[[], bool] | None = None) -> AgentResult:
+               stop_when: Callable[[], bool] | None = None, session_key: str | None = None,
+               pane: str | None = None, label: str | None = None) -> AgentResult:
         """Run one agent turn. The turn lock is held for exactly this call (brainstorm keeps it until
         the plan is approved): before it, nothing; after it, the agent can no longer change anything,
         even though its pane stays open for the human."""
+        session = self._session(session_key or role)
         stamp = int(time.time() * 1000)
         log = self.store.log_dir / f"{self.st.state.lower()}-r{self.st.revision}-{role}-{stamp}.log"
         turn = f"{role}-r{self.st.revision}-{stamp}"
         interactive = role == "brainstorm" or (self.cfg.interactive_agents and getattr(self.runner, "steerable", False))
         env = {**self._env(), "ORCH_TURN_FILE": str(self.store.turn_path), "ORCH_TURN_ID": turn,
                "ORCH_EXPECT": str(expect), "ORCH_STARTED": f"{time.time():.3f}", "ORCH_RUN": self.st.slug,
-               "ORCH_LABEL": f"{role} r{self.st.revision}" if role != "brainstorm" else "brainstorm"}
+               "ORCH_LABEL": (label or (f"{role} r{self.st.revision}" if role != "brainstorm" else "brainstorm"))
+               + (" (resumed)" if session.resume else "")}
+        if pane:
+            env["ORCH_PANE"] = pane
         human = lambda: self.store.has_request("replan") or self.store.has_request("cancel")  # noqa: E731
         self.store.set_turn(turn, role, self.st.state)
         ok = False
         try:
             res = self.runner.run(role, prompt, self.target, env, self.cfg.timeouts.get(timeout_key), log,
-                                  interactive, stop_when or human)
+                                  interactive, stop_when or human, session=session)
             ok = True
         finally:
             if not (ok and keep_turn):
                 self.store.set_turn(None, None, self.st.state)
         if res.stopped and human():
-            self.runner.interrupt(f"{self.st.slug}:{role}")
+            self.runner.interrupt(f"{self.st.slug}:{pane or role}")
         self._log_steering(role, log)
         return res
 
@@ -188,10 +240,13 @@ class Engine:
         self.store.take_request("approve")  # an old approval must never approve the new plan
         self.store.set_turn(None, None, self.st.state)
         archive = self.hd / f"plan-{self.st.replans}"
-        for p in [*self.hd.glob("review-r*"), *self.hd.glob("tests-r*")]:
+        for p in [*self.hd.glob("review-r*"), *self.hd.glob("tests-r*"), *self.hd.glob("test-review-r*"),
+                  *self.hd.glob("qa-run-r*"), *self.hd.glob("feedback")]:
             archive.mkdir(exist_ok=True)
             p.replace(archive / p.name)
         self.st.replans += 1
+        self.st.test_revision, self.st.test_budget_override = 0, None
+        self.st.test_feedback = self.st.tests_head = None
         self.st.revision, self.st.plan_approved = 0, False
         self.st.reason = self.st.failed_from = self.st.last_test_failure = self.st.last_reviewed = None
         self.st.budget_override = None
@@ -244,14 +299,16 @@ class Engine:
             rev, head = self.st.last_reviewed
             since = (rev, self.git.changed_paths(head))
         task_doc = (f"docs/tasks/{self.st.doc_slug or self.st.slug}.md", "the approved task (PRD): what this PR must do")
-        order = [task_doc, *parse_reading_order(impl_md)]
+        tests = [(p, f"acceptance tests, written by QA before the code: {why}".rstrip(": "))
+                 for p, why in parse_test_files(self._tests_md())]
+        order = [task_doc, *tests, *parse_reading_order(impl_md)]
         return render_reviewer_guide(order, self.git.numstat(self.cfg.base_branch), since)
 
     def _body_file(self) -> Path:
         impl = self.hd / "implementation.md"
         impl_md = impl.read_text() if impl.exists() else ""
         body = render_pr_body(self.st.title, impl_md, acceptance_from_prd(self._prd()), self.store.events(),
-                              self._reviews(), guide=self._guide(impl_md))
+                              self._reviews(), guide=self._guide(impl_md), tests_md=self._tests_md())
         path = self.hd / "pr_body.md"
         path.write_text(body)
         return path
@@ -269,8 +326,14 @@ class Engine:
             return f"uncommitted changes left by {role}: {', '.join(dirty[:5])}{more}"
         return None
 
+    def _tests_md(self) -> str:
+        """The QA handoff for the approved tests ('' when this run has no QA stage)."""
+        p = self.hd / "tests.md"
+        return p.read_text() if self.st.tests_head and p.exists() else ""
+
     def _protected_change(self) -> str | None:
-        for path in self.git.changed_paths(self.cfg.base_branch):
+        # Approved QA tests are on the branch already; from then on nothing under them may change.
+        for path in self.git.changed_paths(self.st.tests_head or self.cfg.base_branch):
             if is_protected(path, self.cfg.protected_paths):
                 return f"protected path changed: {path}"
         return None
@@ -339,7 +402,100 @@ class Engine:
             paths.append(rel)
         if paths:
             self.git.add_commit(paths, f"docs: task {self.st.slug}")
+        if self.cfg.qa_agent:
+            return Event.WRITE_TESTS, "orchestrator", note
         return Event.BRANCH_READY, "orchestrator", note
+
+    def _run_suite(self) -> tuple[bool, str]:
+        try:
+            return self.run_tests(self.cfg.test_command, self.target, self.cfg.timeouts.get("validate"))
+        except TimeoutError:
+            return False, "orch: the test command timed out"
+
+    def _write_tests(self) -> Outcome:
+        rework = bool(self.st.test_feedback)
+        round_no = self.st.test_revision + (1 if rework else 0)
+        head = self.git.head()
+        (self.hd / "tests.md").unlink(missing_ok=True)
+        fb = self.hd / "feedback" / f"qa-r{round_no}.md"
+        prompt = qa_prompt(self._prd(), self.hd, self.cfg.protected_paths, self.cfg.test_command,
+                           feedback=self.st.test_feedback, feedback_file=fb if fb.exists() else None,
+                           replanned=self.st.replans > 0 and not rework, round_no=round_no,
+                           leftover=self.git.dirty_paths())
+        res = self._agent("qa", prompt, "write_tests", expect=self.hd / "tests.md", label=f"qa r{round_no}")
+        if res.stopped:
+            return None
+        if res.timed_out:
+            return self._failing("writing tests timed out")
+        if res.exit_code != 0:
+            return self._failing(f"agent exited {res.exit_code}")
+        if err := self._dirty("qa"):
+            return self._failing(err)
+        for path in self.git.changed_paths(head):
+            if not is_protected(path, self.cfg.protected_paths):
+                return self._failing(f"QA changed a non-test file: {path}")
+        on_branch = [p for p in self.git.changed_paths(self.cfg.base_branch) if is_protected(p, self.cfg.protected_paths)]
+        if not on_branch:
+            return self._failing("no tests committed")
+        try:
+            load_tests_handoff(self.hd / "tests.md")
+        except HandoffError as e:
+            return self._failing(f"invalid handoff: {e}")
+        ok, output = self._run_suite()
+        (self.hd / f"qa-run-r{round_no}.txt").write_text(_tail(output, 60))
+        if rework:
+            self.st.test_revision, self.st.test_feedback = round_no, None
+        if no_tests_collected(output):
+            note = "no tests collected"
+        else:
+            note = "tests already pass" if ok else "tests fail, as expected before implementation"
+        return Event.TESTS_WRITTEN, "qa", note
+
+    def _review_tests(self) -> Outcome:
+        if self._accept_manual:  # you wrote or fixed the tests yourself
+            self._accept_manual = False
+            self.st.tests_head, self.st.test_feedback = self.git.head(), None
+            if not (self.hd / "tests.md").exists():
+                (self.hd / "tests.md").write_text("## Summary\nTests fixed by hand by the human.\n\n## Test files\n\n"
+                                                  "## Criteria coverage\n\n## Interface\nSee the tests.\n")
+            return Event.TESTS_APPROVED, "human", "accepted your tests"
+        n = self.st.test_revision
+        run_file = self.hd / f"qa-run-r{n}.txt"
+        path = self.hd / "test-review.json"
+        prompt = test_review_prompt(self._prd(), (self.hd / "tests.md").read_text(),
+                                    run_file.read_text() if run_file.exists() else "", self.hd, n, self.test_budget)
+        review = None
+        for attempt in range(2):
+            path.unlink(missing_ok=True)
+            head = self.git.head()
+            res = self._agent("test_review", prompt, "test_review", expect=path, session_key="brainstorm",
+                              pane="brainstorm", label=f"brainstorm - test review r{n}")
+            if res.stopped:
+                return None
+            if err := self._dirty("test review"):
+                return self._failing(err)
+            if self.git.head() != head:
+                return self._failing("test review made commits")
+            if res.timed_out:
+                return self._failing("test review timed out")
+            if res.exit_code != 0:
+                return self._failing(f"agent exited {res.exit_code}")
+            try:
+                review = load_test_review(path)
+                break
+            except HandoffError as e:
+                if attempt == 1:
+                    return self._failing(f"invalid handoff: {e}")
+                prompt += f"\n\nYour previous test-review.json was rejected: {e}\nWrite a valid one."
+        shutil.copy(path, self.hd / f"test-review-r{n}.json")
+        if review.verdict == "approve":
+            self.st.tests_head, self.st.test_feedback = self.git.head(), None
+            return Event.TESTS_APPROVED, "brainstorm", review.notes[:80]
+        self.st.test_feedback = _test_feedback(review)
+        self._feedback_file(f"qa-r{n + 1}", self.st.test_feedback)
+        if n < self.test_budget:
+            return Event.TESTS_REJECTED, "brainstorm", review.findings[0].summary
+        return self._failing("test review rounds spent")
 
     def _accept(self) -> None:
         self._accept_manual = False
@@ -357,7 +513,8 @@ class Engine:
         res = self._agent("implementer", implementer_prompt(self._prd(), self.hd, None,
                                                             protected=self.cfg.protected_paths,
                                                             replanned=self.st.replans > 0,
-                                                            leftover=self.git.dirty_paths()),
+                                                            leftover=self.git.dirty_paths(),
+                                                            tests_md=self._tests_md()),
                           "implement", expect=self.hd / "implementation.md")
         if res.stopped:
             return None
@@ -396,7 +553,7 @@ class Engine:
         self.st.last_test_failure = None
         path = self.hd / "review.json"
         prompt = reviewer_prompt(self._prd(), self.st.pr_number, self.hd, self.st.revision,
-                                 self.cfg.test_command, self.cfg.review_context)
+                                 self.cfg.test_command, self.cfg.review_context, qa_tests=bool(self.st.tests_head))
         review = None
         for attempt in range(2):
             path.unlink(missing_ok=True)
@@ -442,9 +599,12 @@ class Engine:
             findings = reviews[max(past)].blocking if past else None
         head = self.git.head()
         (self.hd / "implementation.md").unlink(missing_ok=True)
+        fb = self._feedback_file(f"implementer-r{self.st.revision + 1}", _repair_feedback(
+            findings, self.st.last_test_failure))
         res = self._agent("implementer", implementer_prompt(
             self._prd(), self.hd, findings, test_failure=self.st.last_test_failure,
-            protected=self.cfg.protected_paths, leftover=self.git.dirty_paths()), "implement",
+            protected=self.cfg.protected_paths, leftover=self.git.dirty_paths(),
+            tests_md=self._tests_md(), feedback_file=fb), "implement",
             expect=self.hd / "implementation.md")
         if res.stopped:
             return None
@@ -459,6 +619,18 @@ class Engine:
             ok, output = self.run_tests(self.cfg.test_command, self.target, self.cfg.timeouts.get("validate"))
         except TimeoutError:
             return self._failing("validate timed out")
+        if not ok and no_tests_collected(output):
+            if self.st.tests_head:  # QA's approved tests should be there; something removed them
+                return self._failing("no tests collected, but QA's approved tests should be on this branch")
+            # A project without tests: nothing failed, so don't send the implementer to "fix" it.
+            path = self.hd / "tests-none.md"
+            path.write_text("### No tests ran\n\n`" + " ".join(self.cfg.test_command) + "` collected no tests, "
+                            "so this PR is unverified by tests. Turn on `qa_agent` in orch.toml to have a QA "
+                            "agent write them.\n")
+            self.gh.comment(self.st.pr_number, path)
+            self.st.last_test_failure = None
+            self.gh.mark_ready(self.st.pr_number)
+            return Event.TESTS_PASSED, "orchestrator", "no tests collected"
         if ok:
             self.st.last_test_failure = None
             self.gh.mark_ready(self.st.pr_number)
@@ -480,3 +652,23 @@ class Engine:
             return self._failing("PR closed without merge")
         self.sleep(self.cfg.merge_poll_s)
         return None
+
+
+def _test_feedback(review: TestReviewHandoff) -> str:
+    lines = ["The plan's author rejected the tests:", ""]
+    for f in review.findings:
+        about = f" (criterion: {f.criterion})" if f.criterion else ""
+        lines.append(f"- `{f.file}`{about}: {f.summary}")
+    if review.notes:
+        lines += ["", f"Notes: {review.notes}"]
+    return "\n".join(lines)
+
+
+def _repair_feedback(findings, test_failure: str | None) -> str:
+    if findings:
+        return "The reviewer's blocking findings:\n\n" + "\n".join(
+            f"- `{f.file}" + (f":{f.line}" if f.line is not None else "") + f"`: {f.summary}"
+            + (f" Repro: {f.repro}" if f.repro else "") for f in findings)
+    if test_failure:
+        return f"The test suite failed:\n\n```\n{test_failure}\n```"
+    return "No feedback recorded for this round."

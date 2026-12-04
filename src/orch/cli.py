@@ -106,7 +106,8 @@ def _help_panel(in_pane: bool = False) -> Panel:
     return Panel(t, title="orch commands", border_style="cyan", width=min(console.width, 120))
 
 WORKING = {State.BRAINSTORMING: "brainstorm", State.IMPLEMENTING: "implementer", State.REPAIRING: "implementer",
-           State.REVIEWING: "reviewer"}
+           State.REVIEWING: "reviewer", State.WRITING_TESTS: "QA agent",
+           State.REVIEWING_TESTS: "brainstorm agent (reviewing QA's tests)"}
 
 
 def _hint(st: RunState, live: bool) -> str:
@@ -132,9 +133,13 @@ def _hint(st: RunState, live: bool) -> str:
     return ""
 
 
-def _status_panel(st: RunState, store: RunStore, budget: int, live: bool = False) -> Panel:
+def _status_panel(st: RunState, store: RunStore, budget: int, live: bool = False,
+                  test_budget: int | None = None) -> Panel:
     head = Table.grid(padding=(0, 2))
     head.add_row("State", f"[{STYLE.get(st.state, 'bold yellow')}]{st.state}[/]")
+    if test_budget is not None:
+        approved = " (approved)" if st.tests_head else ""
+        head.add_row("Test rounds", f"{st.test_revision} / {test_budget}{approved}")
     head.add_row("Revision", f"{st.revision} / {budget}")
     head.add_row("Branch", st.branch)
     head.add_row("PR", f"#{st.pr_number}" if st.pr_number else "-")
@@ -163,7 +168,8 @@ def _build_engine(target: Path, store: RunStore, cfg: OrchConfig, no_tmux: bool)
     def show(st: RunState) -> None:
         if live:
             console.clear()
-        console.print(_status_panel(st, store, engine.budget, live=live))
+        console.print(_status_panel(st, store, engine.budget, live=live,
+                                    test_budget=engine.test_budget if cfg.qa_agent else None))
 
     engine.on_change = show
     return engine
@@ -503,7 +509,7 @@ def cmd_resume(args) -> int:
     if resume_state not in (State.BRAINSTORMING, State.AWAITING_PLAN_APPROVAL, State.BRANCH_CREATED, None):
         git = Git(target)
         dirty = git.dirty_paths()
-        agent_step = resume_state in (State.IMPLEMENTING, State.REPAIRING) and not args.accept
+        agent_step = resume_state in (State.IMPLEMENTING, State.REPAIRING, State.WRITING_TESTS) and not args.accept
         if dirty and not agent_step:
             return _fail("the repo has uncommitted changes; commit them (then use --accept) or discard them")
         if git.current_branch() != st.branch:
@@ -560,8 +566,10 @@ def cmd_status(args) -> int:
             return _fail(f"no run named {args.slug}")
         store = found[1]
         st = store.load()
-        budget = st.budget_override if st.budget_override is not None else load_config(target).revision_budget
-        console.print(_status_panel(st, store, budget))
+        cfg = load_config(target)
+        budget = st.budget_override if st.budget_override is not None else cfg.revision_budget
+        tb = st.test_budget_override if st.test_budget_override is not None else cfg.test_review_budget
+        console.print(_status_panel(st, store, budget, test_budget=tb if cfg.qa_agent else None))
         return 0
     table = Table(title="orch runs")
     for col in ("run", "state", "branch", "revision", "PR", "reason"):
@@ -597,9 +605,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p = with_target(sub.add_parser("resume", help="continue a run, or reopen one that needs attention"))
     p.add_argument("slug")
-    p.add_argument("--budget", type=int, default=None, help="new total repair-round budget")
+    p.add_argument("--budget", type=int, default=None,
+                   help="new total repair-round budget (or test-review rounds, if QA's rounds ran out)")
     p.add_argument("--accept", action="store_true",
-                   help="you fixed the stopped step by hand and committed; continue without rerunning the agent")
+                   help="you fixed the stopped step by hand and committed; continue without rerunning the agent "
+                        "(for tests: your tests count as approved)")
     p.add_argument("--no-tmux", action="store_true")
     p.set_defaults(fn=cmd_resume)
 

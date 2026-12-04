@@ -1,6 +1,6 @@
 """Claude Code PreToolUse hook. Exit code 2 blocks the tool call and shows the reason to the agent.
 
-Usage (from a role's settings file): python -I -m orch.guard <implementer|reviewer|brainstorm>
+Usage (from a role's settings file): python -I -m orch.guard <implementer|reviewer|brainstorm|qa|test_review>
 Env: ORCH_HANDOFF_DIR, ORCH_PROTECTED (colon-separated), ORCH_TARGET, ORCH_TASK_PATH,
 ORCH_TURN_FILE + ORCH_TURN_ID (the turn lock: an agent may only change things during its own turn).
 """
@@ -13,7 +13,9 @@ import sys
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-Role = Literal["implementer", "reviewer", "brainstorm"]
+Role = Literal["implementer", "reviewer", "brainstorm", "qa", "test_review"]
+ROLES = ("implementer", "reviewer", "brainstorm", "qa", "test_review")
+COMMITTERS = ("implementer", "qa")
 
 WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 SHELLS = {"bash", "sh", "zsh", "dash"}
@@ -139,10 +141,12 @@ def _check_gh(role: Role, args: list[str]) -> Decision:
             return _deny("agents may not approve PRs")
         if role == "reviewer" and (sub in REVIEWER_GH_PR_WRITES or sub == "review"):
             return _deny("the reviewer is read-only; the orchestrator posts your review from review.json")
+        if role in ("qa", "test_review") and sub not in ("view", "diff", "list", "status", "checks"):
+            return _deny(f"the {role} agent has no PR to change; orch opens the PR later")
     if args[:1] == ["api"]:
         if any("merge" in a for a in args):
             return _deny("agents may not merge through the GitHub API")
-        if role == "reviewer":
+        if role in ("reviewer", "qa", "test_review"):
             method = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-X", "--method")), "GET")
             if method.upper() != "GET" or any(a in GH_API_WRITE_FLAGS for a in args):
                 return _deny("the reviewer may only read from the GitHub API")
@@ -171,7 +175,7 @@ def _check_tokens(role: Role, tokens: list[str]) -> Decision:
             return _deny(f"agents may not run `git {sub}`")
         if sub == "reset" and "--hard" in rest:
             return _deny("agents may not hard-reset")
-        if sub == "commit" and role != "implementer":
+        if sub == "commit" and role not in COMMITTERS:
             return _deny(f"the {role} may not commit")
         if sub == "commit" and "--amend" in rest:
             return _deny("amending rewrites pushed history; make a new commit instead")
@@ -221,14 +225,20 @@ def _check_write(role: Role, raw: str, cwd: Path, handoff_dir: Path, protected: 
         return _deny("the brainstorm agent may only edit the task file")
     if _under(path, hd):
         return ALLOW
-    if role == "reviewer":
-        return _deny("the reviewer is read-only; write only your handoff file")
+    if role in ("reviewer", "test_review"):
+        who = "the reviewer is" if role == "reviewer" else "test review is"
+        return _deny(f"{who} read-only; write only your handoff file")
     root = Path(os.environ.get("ORCH_TARGET") or cwd).resolve()
     if not _under(path, root):
         return ALLOW
     rel = path.relative_to(root).as_posix()
     if rel == ".orch" or rel.startswith(".orch/"):
         return _deny("orchestrator state is off limits")
+    if role == "qa":
+        if is_protected(rel, protected):
+            return ALLOW
+        return _deny(f"the QA agent writes only tests, under {', '.join(protected) or 'the protected paths'}; "
+                     "the implementer writes the code")
     if p := is_protected(rel, protected):
         return _deny(f"`{p}` is protected; tests belong to the human")
     return ALLOW
@@ -272,7 +282,7 @@ def turn_decision(tool: str, turn_file: str | None, turn_id: str | None) -> Deci
 
 def main() -> int:
     role = sys.argv[1] if len(sys.argv) > 1 else ""
-    if role not in ("implementer", "reviewer", "brainstorm"):
+    if role not in ROLES:
         print(f"orch.guard: unknown role {role!r}", file=sys.stderr)
         return 2
     try:
