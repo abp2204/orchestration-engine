@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 from typing import Callable, NamedTuple, Protocol
 
+from orch import agentview
+from orch import settings as user_settings
 from orch.guard import Role
 from orch.roles import settings_for
 from orch.signals import KICKOFF_PREFIX
@@ -163,6 +165,7 @@ class TmuxRunner:
         self.target = session or os.environ.get("TMUX_PANE") or "orch"
         self.poll_s = poll_s
         self._styled = False
+        self.main = self.target  # the orch pane's id, once known (see _style)
 
     def _tmux(self, *args: str) -> str:
         return subprocess.run(["tmux", *args], capture_output=True, text=True, check=True).stdout.strip()
@@ -194,19 +197,36 @@ class TmuxRunner:
             return
         self._styled = True
         self._try("set-option", "-p", "-t", self.target, "@orch_label", "orch")
+        self.main = agentview.register_main(self.target) or self.target
+        agentview.bind_keys()
         self._try("set-option", "-w", "-t", self.target, "pane-border-status", "top")
         self._try("set-option", "-w", "-t", self.target, "pane-border-format",
                   " #{?@orch_label,#{@orch_label},#{pane_title}} ")
 
     def _open(self, key: str, cwd: Path, line: str) -> str:
+        """Start (or restart) the role's pane. With one agent at a time (the default), the agent
+        that starts working is the one shown on the right; the others keep running off screen."""
+        one = user_settings.load()["agent_view"] != "all"
         if pane := self._find(key):
             self._tmux("respawn-pane", "-k", "-t", pane, "-c", str(cwd), "bash", "-c", line)
+            self._arrange(pane, one)
             return pane
-        pane = self._tmux("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", self.target, "-c", str(cwd),
+        pane = self._tmux("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", self.main, "-c", str(cwd),
                           "bash", "-c", line)
         self._try("set-option", "-p", "-t", pane, "@orch_pane", key)
-        self._try("select-layout", "-t", self.target, "main-vertical")
+        self._arrange(pane, one)
         return pane
+
+    def _arrange(self, pane: str, one: bool) -> None:
+        if one:
+            agentview.show(pane, self.main)
+        else:
+            agentview.show_all(self.main)
+
+    def agents(self) -> list[agentview.Agent]:
+        """The agent panes for the orch pane's "Agents open" list."""
+        self._style()
+        return agentview.agents(self.main)
 
     def run(self, role, prompt, cwd, env, timeout_s, log_path, interactive=False, stop_when=None,
             session=None) -> AgentResult:

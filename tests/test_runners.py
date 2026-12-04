@@ -249,3 +249,76 @@ def test_tmux_interactive_timeout_keeps_pane(tmux, monkeypatch):
                                   interactive=True)
     assert r.timed_out
     assert [p for p in _panes() if p[1] == "demo:implementer"][0][2] == "implementer r0 - timed out"
+
+
+# ---- one agent at a time on the right ---------------------------------------------------------
+
+def _where():
+    """{key: window name} for agent panes, plus the orch window's name."""
+    out = subprocess.run(["tmux", "list-panes", "-s", "-t", "t", "-F", "#{@orch_pane}\t#{window_name}\t#{pane_dead}"],
+                         capture_output=True, text=True).stdout
+    return {k: (w, d) for k, w, d in (l.split("\t") for l in out.splitlines()) if k}
+
+
+def _three_agents(tmux, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmux / "cfg"))
+    _sim(tmux, monkeypatch, 'echo "## Summary" > "$ORCH_EXPECT"')
+    runner = TmuxRunner("t", 0.05)
+    for role in ("qa", "implementer", "reviewer"):
+        runner.run(role, "go", tmux, _env(tmux), 30, tmux / "logs" / f"{role}.log", interactive=True)
+    return runner
+
+
+def test_one_agent_shown_others_parked_and_running(tmux, monkeypatch):
+    from orch import agentview
+    runner = _three_agents(tmux, monkeypatch)
+    ags = runner.agents()
+    assert [a.key for a in ags] == ["demo:qa", "demo:implementer", "demo:reviewer"]
+    assert [a.shown for a in ags] == [False, False, True]  # the newest working agent is on the right
+    where = _where()
+    assert where["demo:reviewer"][0] != where["demo:qa"][0] == where["demo:implementer"][0] == "agents"
+    assert all(d == "0" for _, d in where.values())  # parked agents keep running
+    agentview.cycle(runner.main, 1)
+    assert [a.shown for a in runner.agents()] == [True, False, False]  # wraps around
+    agentview.cycle(runner.main, -1)
+    assert [a.shown for a in runner.agents()] == [False, False, True]
+    agentview.pick(runner.main, 1)
+    assert [a.shown for a in runner.agents()] == [False, True, False]
+    panes = subprocess.run(["tmux", "list-panes", "-t", runner.main], capture_output=True, text=True).stdout
+    assert len(panes.splitlines()) == 2  # orch + one agent, never more
+
+
+def test_restarted_agent_comes_to_the_front(tmux, monkeypatch):
+    runner = _three_agents(tmux, monkeypatch)
+    runner.run("qa", "again", tmux, _env(tmux), 30, tmux / "logs" / "qa2.log", interactive=True)
+    assert [a.key for a in runner.agents() if a.shown] == ["demo:qa"]
+
+
+def test_view_all_and_back_to_one(tmux, monkeypatch):
+    from orch import agentview
+    runner = _three_agents(tmux, monkeypatch)
+    agentview.show_all(runner.main)
+    assert all(a.shown for a in runner.agents())
+    agentview.one(runner.main)
+    assert sum(a.shown for a in runner.agents()) == 1
+
+
+def test_ctrl_b_tab_binding_cycles(tmux, monkeypatch):
+    runner = _three_agents(tmux, monkeypatch)
+    keys = subprocess.run(["tmux", "list-keys", "-T", "prefix", "Tab"], capture_output=True, text=True).stdout
+    assert "orch.cli agents next" in keys
+    cmd = keys.split("run-shell -b ", 1)[1].strip()
+    cmd = cmd[1:-1].replace('\\"', '"') if cmd.startswith('"') else cmd
+    subprocess.run(["tmux", "run-shell", "-t", runner.main, cmd], check=True)
+    assert [a.key for a in runner.agents() if a.shown] == ["demo:qa"]
+
+
+def test_orch_agents_command(tmux, monkeypatch, capsys):
+    from orch.cli import main
+    runner = _three_agents(tmux, monkeypatch)
+    session = subprocess.run(["tmux", "display-message", "-p", "-t", runner.main, "#{session_id}"],
+                             capture_output=True, text=True).stdout.strip()
+    assert main(["agents", "2", "--session", session]) == 0
+    out = capsys.readouterr().out
+    assert "Agents open" in out and "showing" in out
+    assert [a.key for a in runner.agents() if a.shown] == ["demo:implementer"]
